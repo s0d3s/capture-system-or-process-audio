@@ -10,7 +10,7 @@ checksum = "beb9e990c0a33699f1984d85a6abead615ccc72dd8130bf3e15dcabe2ca149c9"
 
 [[package]]
 name = "capture-system-or-process-audio"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "allocation-counter",
  "capture-system-or-process-audio-core",
@@ -21,14 +21,14 @@ dependencies = [
 
 [[package]]
 name = "capture-system-or-process-audio-core"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "crossbeam-utils",
 ]
 
 [[package]]
 name = "capture-system-or-process-audio-linux"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "capture-system-or-process-audio-core",
  "libloading",
@@ -36,14 +36,14 @@ dependencies = [
 
 [[package]]
 name = "capture-system-or-process-audio-macos"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "capture-system-or-process-audio-core",
 ]
 
 [[package]]
 name = "capture-system-or-process-audio-windows"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "capture-system-or-process-audio-core",
  "windows",

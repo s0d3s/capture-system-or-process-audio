@@ -118,7 +118,7 @@ import capture_system_or_process_audio as cspa
 converter = cspa.OutputConverter(
     rate=16000,
     channels=1,
-    sample_format=cspa.SampleType.F32,
+    sample_format=cspa.SampleType.F32,  # or "f32"
 )
 
 targets = [
@@ -162,7 +162,7 @@ import capture_system_or_process_audio as cspa
 
 async def stream_audio() -> None:
     cancel = cspa.Cancellation()
-    conv = cspa.OutputConverter(rate=24000, channels=1, sample_format="i16")
+    conv = cspa.OutputConverter(rate=24000, channels=1, sample_format=cspa.SampleType.I16)  # or "i16"
 
     async with cspa.capture(
         cspa.default_output(),
@@ -308,7 +308,7 @@ with pyaudio.PyAudio() as p:
 ```python title="modern_cspa.py"
 import capture_system_or_process_audio as cspa
 
-conv = cspa.OutputConverter(rate=16000, channels=1, sample_format="i16")
+conv = cspa.OutputConverter(rate=16000, channels=1, sample_format=cspa.SampleType.I16)  # or "i16"
 
 with cspa.capture(cspa.default_output(), output_converter=conv, silence_on_idle=True) as stream:
     outcome = stream.read(1024, timeout_ms=200)
@@ -316,4 +316,4 @@ with cspa.capture(cspa.default_output(), output_converter=conv, silence_on_idle=
     print(f"Captured {outcome.frames} frames ({len(raw_bytes)} B) without silent stalls")
 ```
 
-See [Ecosystem Integration & Drop-In Adapters](/capture-system-or-process-audio/adapters/overview/) for direct `NumPy` / `faster-whisper` / `wave` recipes and the upcoming zero-rewrite `PyAudioWPatch` adapter preview.
+Want to migrate without rewriting your existing `Stream.read()` or `stream_callback` code? Use the [**PyAudio & PyAudioWPatch Drop-In Adapter**](/capture-system-or-process-audio/adapters/pyaudio-and-pyaudiowpatch/) (`import capture_system_or_process_audio.adapters.pyaudio as pyaudio`) or explore all 5 modules in [Ecosystem Integrations & Drop-In Adapters](/capture-system-or-process-audio/adapters/overview/).

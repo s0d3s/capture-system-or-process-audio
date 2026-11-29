@@ -60,7 +60,7 @@ What happens if a user changes their Windows speaker sample rate from `48 kHz` t
     conv = cspa.OutputConverter(
         rate=16000,
         channels=1,
-        sample_format=cspa.SampleType.I16,
+        sample_format=cspa.SampleType.I16,  # or "i16"
         dither=cspa.DitherMode.TPDF,
     )
     req = cspa.request(

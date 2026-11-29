@@ -1,22 +1,23 @@
 ---
 title: Ecosystem Integrations & Drop-In Adapters
-description: Verified NumPy, faster-whisper, wave, and asyncio recipes today plus Planned drop-in PyAudioWPatch, sounddevice, SoundCard, and Node.js adapters.
+description: Direct NumPy, faster-whisper, wave, and asyncio recipes plus zero-rewrite Python drop-in adapters (PyAudioWPatch, sounddevice, SoundCard, STT) and Planned Node.js.
 ---
 
-import { Aside } from '@astrojs/starlight/components';
+import { Aside, CardGrid, LinkCard } from '@astrojs/starlight/components';
 import CapabilityBadge from '../../../components/CapabilityBadge.astro';
 
 `capture-system-or-process-audio` is designed around a strict 4-layer boundary: **Backends capture. Core orders and buffers. Manager plans, monitors, mixes and reopens sessions. Adapters adapt.**
 
-This guide is organized into two clearly separated parts:
-1. **Works Today (`v1.4.0`):** Zero-overhead direct integration recipes for **`NumPy` / `SciPy`**, **`faster-whisper` / STT**, **stdlib `wave`**, and **`asyncio` / Realtime WebSockets** using the `1.4.0` API.
-2. **Planned:** Architectural overview, cross-library representation rules, and roadmap for zero-rewrite **Drop-In Python `Adapters`** (`PyAudio` / `PyAudioWPatch`, `python-sounddevice`, `SoundCard`, `SpeechRecognition`) and the **`Node.js / TypeScript / Electron` (`napi-rs`) SDK**.
+This guide is organized into three parts:
+1. **Direct Native SDK Recipes:** Zero-overhead integrations for **`NumPy` / `SciPy`**, **`faster-whisper` / STT**, **stdlib `wave`**, and **`asyncio` / Realtime WebSockets** using `cspa.capture(...)` directly.
+2. **Zero-Rewrite Python Drop-In `Adapters` (`capture_system_or_process_audio.adapters.*`):** Shipped pure-Python compatibility layers for **`PyAudio` / `PyAudioWPatch`**, **`python-sounddevice`**, **`SoundCard`**, **`SpeechRecognition`**, and **`faster-whisper` / `Silero VAD` / `PvRecorder` / `PyAV`**.
+3. **Planned `Node.js / TypeScript / Electron` SDK (`napi-rs`):** Architectural contract for upcoming `Node-API` bindings.
 
 ---
 
-## Part 1 — Works Today: Direct Ecosystem Recipes :badge[v1.4.0]{variant=success}
+## Part 1 — Direct Native SDK Recipes
 
-Every recipe below runs directly on the `capture-system-or-process-audio` `1.4.0` wheel with zero wrapper packages needed.
+Every recipe below runs directly on `cspa.capture(...)` with zero external wrapper packages needed.
 
 ### 1. `NumPy` & `SciPy` Zero-Copy 2D `(frames, channels)` Views
 
@@ -25,7 +26,7 @@ Every recipe below runs directly on the `capture-system-or-process-audio` `1.4.0
 ```python title="numpy_zero_copy.py"
 import capture_system_or_process_audio as cspa
 
-conv = cspa.OutputConverter(rate=48000, channels=2, sample_format=cspa.SampleType.F32)
+conv = cspa.OutputConverter(rate=48000, channels=2, sample_format=cspa.SampleType.F32)  # or "f32"
 
 with cspa.capture(cspa.default_output(), output_converter=conv, silence_on_idle=True) as stream:
     outcome = stream.read(960, timeout_ms=200)
@@ -50,7 +51,7 @@ import capture_system_or_process_audio as cspa
 stt_conv = cspa.OutputConverter(
     rate=16000,
     channels=1,
-    sample_format=cspa.SampleType.F32,
+    sample_format=cspa.SampleType.F32,  # or "f32"
 )
 
 # Mixes user microphone + Zoom call audio in Rust with 64-frame crossfade drift sync:
@@ -74,7 +75,7 @@ import capture_system_or_process_audio as cspa
 wav_conv = cspa.OutputConverter(
     rate=48000,
     channels=2,
-    sample_format=cspa.SampleType.I16,
+    sample_format=cspa.SampleType.I16,  # or "i16"
     dither=cspa.DitherMode.TPDF,
 )
 
@@ -103,7 +104,7 @@ import capture_system_or_process_audio as cspa
 
 
 async def build_realtime_payloads() -> list[str]:
-    pcm24k = cspa.OutputConverter(rate=24000, channels=1, sample_format="i16")
+    pcm24k = cspa.OutputConverter(rate=24000, channels=1, sample_format=cspa.SampleType.I16)  # or "i16"
     payloads: list[str] = []
 
     async with cspa.capture(
@@ -123,37 +124,89 @@ if __name__ == "__main__":
 
 ---
 
-## Part 2 — Zero-Rewrite Drop-In `Adapters` & `Node.js` SDK :badge[Planned]{variant=caution}
+## Part 2 — Zero-Rewrite Python Drop-In `Adapters` :badge[Available]{variant=success}
 
-<Aside type="caution" title="Roadmap Notice — Not in v1.4.0">
-The Drop-In Python `Adapters` and `Node.js / TypeScript` (`napi-rs`) package described below are **planned**. They are not present in `capture-system-or-process-audio` `1.4.0`; use the Part 1 direct recipes above today.
-</Aside>
+Already have code written against `PyAudioWPatch`, `pyaudio`, `sounddevice`, `soundcard`, `speech_recognition`, `faster-whisper`, or `pvrecorder`? Swap one `import` line to upgrade legacy microphone or Windows-only scripts to cross-platform speaker loopback, per-app isolation (`target=cspa.find_app("Zoom")`), and `[Microphone + App]` live mixing — with **zero PortAudio C libraries** required:
 
-### Why Layer-4 Drop-In Adapters Matter
+```python title="one_line_import_swap.py"
+import capture_system_or_process_audio as cspa
+import capture_system_or_process_audio.adapters.sounddevice as sd
+
+# Drop-in sounddevice InputStream — upgraded to isolate a single app (or default speakers):
+with sd.InputStream(
+    samplerate=16000,
+    channels=1,
+    dtype="float32",
+    target=cspa.default_output(),
+) as stream:
+    indata, overflowed = stream.read(1600)  # Exact (1600, 1) float32 ndarray; never hangs on silence
+    print("Captured:", indata.shape, indata.dtype, "overflowed=", overflowed)
+```
+
+### Shipped Python Drop-In Adapter Matrix (`5` Modules)
+
+| Submodule (`cspa.adapters.*`) | Replaces / Integrates With | Key Entry Points | Status |
+| --- | --- | --- | --- |
+| [**`adapters.pyaudio`**](/capture-system-or-process-audio/adapters/pyaudio-and-pyaudiowpatch/) | `pyaudio` & `PyAudioWPatch` | `PyAudio`, `Stream.read(num_frames)`, `stream_callback`, `get_default_wasapi_loopback()`, `paInt16` / `paFloat32` / `paInt24` / `paInt32` | <CapabilityBadge status="supported" /> |
+| [**`adapters.sounddevice`**](/capture-system-or-process-audio/adapters/sounddevice/) | `python-sounddevice` | `InputStream`, `RawInputStream` (zero-NumPy + `int24`), `rec()`, `wait()`, `stop()`, `CallbackFlags`, `query_devices()` | <CapabilityBadge status="supported" /> |
+| [**`adapters.soundcard`**](/capture-system-or-process-audio/adapters/soundcard/) | `SoundCard` (`include_loopback=True`) | `default_microphone()`, `get_microphone(..., include_loopback=True)`, `app_microphone()`, `process_microphone()`, `Recorder.record()` & `flush()` | <CapabilityBadge status="supported" /> |
+| [**`adapters.speech_recognition`**](/capture-system-or-process-audio/adapters/speech-recognition/) | `SpeechRecognition` (`sr.AudioSource`) | `Microphone`, `LoopbackSource`, `CspaAudioSource`, `make_audio_source()` (`0` `PyAudio` install required) | <CapabilityBadge status="supported" /> |
+| [**`adapters.stt`**](/capture-system-or-process-audio/adapters/whisper-and-live-stt/) | `faster-whisper`, Silero VAD, `pvrecorder`, `PyAV` | `WhisperStream`, `iter_whisper_chunks()`, `aiter_whisper_chunks()`, `VadStream`, `PvRecorder`, `to_pyav_frame()` | <CapabilityBadge status="supported" /> |
+
+### Four Shared Guarantees Across Every Python Adapter
 
 Existing Python codebases built on `PyAudio` / `PyAudioWPatch`, `python-sounddevice`, `SoundCard`, or `SpeechRecognition` assume microphone-centric semantics that break or deadlock on native OS process/speaker loopback unless adapted carefully:
 
-1. **Preventing the Silent Loopback Deadlock (`silence_on_idle=True` by default):** Code written for `PyAudio.Stream.read(1024)` or `sd.InputStream.read(1024)` expects every read to return on wall-clock schedule. Because Windows WASAPI loopback emits `0` packets when speakers are idle, naive ports hang forever during silence. The planned adapters enable `silence_on_idle=True` by default (with opt-out).
-2. **Zero-Copy Exact-Frame Reblocking Across Continuity Boundaries:** `ManagedStream.read(N)` intentionally stops at device/format boundaries (`PartialReason.BOUNDARY`), returning `0..N` frames. A shared `ExactFrameReader` ring over `ManagedStream.read_into` delivers exact `num_frames` chunks expected by `PyAudio`, `sounddevice`, and `SoundCard` without extra intermediate copies.
-3. **Target Upgrade Without Silent Fallback:** Every adapter preserves legacy `device=` / `input_device_index=` kwargs while adding `target: CaptureTarget | Sequence[CaptureTarget]` — so any existing `sounddevice`, `PyAudioWPatch`, or `SpeechRecognition` pipeline can switch to `target=cspa.find_app("Teams")` or `target=[cspa.microphone(), cspa.find_app("Zoom")]` while preserving strict `CapabilityError` honesty.
-4. **Cross-Library Shape & Scaling Fidelity:**
-   - **Mono Shape Rule:** `sounddevice.InputStream` and `SoundCard._Recorder` always emit **2D `(frames, 1)`** for mono, whereas `soundfile.read(..., always_2d=False)` and `faster-whisper` expect **1D `(frames,)`**, and `PyAV` expects `(1, frames * channels)` packed or `(channels, frames)` planar.
-   - **Safe Callback Lifetimes:** Unlike `sounddevice`'s borrowed PortAudio CFFI buffer (which dangles immediately when `callback` returns), `PcmBlock`-backed views stay memory-safe via `Arc` pool ownership.
-   - **`paInt24` vs `get_format_from_width(4)`:** Explicit mapping avoids `PyAudio.get_format_from_width(4)`'s `paFloat32` vs `32-bit int` trap and documents `unpack_i24=True`'s `[-2^23, 2^23 - 1]` vs `soundfile` `PCM_24` left-shifted `[-2^31, 2^31 - 256]` (`256x`) convention.
+1. **Silent-Loopback Deadlock Protection (`silence_on_idle=True` by default):** Code written for `PyAudio.Stream.read(1024)` or `sd.InputStream.read(1024)` expects every read to return on wall-clock schedule. Because idle OS speaker endpoints emit `0` packets, naive ports hang forever during silence. Every adapter enables `silence_on_idle=True` (`idle_grace_ns=30_000_000`) by default, with explicit `silence_on_idle=False` opt-out.
+2. **Zero-Intermediate-Copy Exact Framing (`ExactFrameBuffer`):** `ManagedStream.read(N)` stops at device/format continuity boundaries (`PartialReason.BOUNDARY`), returning `0..N` frames. All 5 adapters share a thread-safe `ExactFrameBuffer` built directly on `ManagedStream.read_into(...)` so exact `num_frames` requests fill caller buffers with `0` extra intermediate PCM copies on the fast path.
+3. **Side-Effect-Free Inactive Construction & Upgradeable `target=`:** Constructing an inactive stream (`PyAudio.open(..., start=False)` or `sd.InputStream(...)` before `.start()`) validates formats and OS capabilities via `CaptureRequest.inspect()` while opening **`0` OS audio handles**. Every adapter accepts legacy `device=` / `input_device_index=` arguments **plus** `target: CaptureTarget | Sequence[CaptureTarget]` — never silently falling back to full-system audio when per-process capture is unsupported (`CapabilityError`).
+4. **Cross-Library Shape, Lifetime & Bit-Depth Fidelity:**
+   - **Mono Shape Rule:** `adapters.sounddevice.InputStream` and `adapters.soundcard.Recorder` always emit **2D `(frames, 1)`** for mono, whereas `adapters.stt.WhisperStream` emits **1D `(samples,)`** for `faster-whisper`, and `adapters.stt.to_pyav_frame` formats `(1, frames * channels)` packed or `(channels, frames)` planar arrays for `PyAV`.
+   - **Memory-Safe Callback Buffers:** Unlike `sounddevice`'s borrowed PortAudio CFFI buffer (which dangles as soon as `callback` returns), adapter callback buffers remain valid Python/NumPy objects after callback return, and free-threaded Python `3.14t`/`3.15t` (`-Xgil=0`) is supported natively.
+   - **24-Bit & 32-Bit Width Clarity:** `pyaudio.get_format_from_width(3)` maps to packed 3-byte `paInt24` (`RawInputStream(dtype="int24")` also works without NumPy), while `get_format_from_width(4)` preserves `PyAudio`'s `paFloat32` convention (`paInt32` is available explicitly).
 
-### Planned Python Drop-In Adapter Matrix
+### Adapter Guides & Complete API Reference
 
-| Adapter Surface | Target Ecosystem | Delivery Contract | Status |
-| --- | --- | --- | --- |
-| **`PyAudioAdapter` / `PyAudioStreamAdapter`** | `pyaudio` & `PyAudioWPatch` | Exact-frame `stream.read(num_frames, exception_on_overflow=True) -> bytes` + `(in_data, frames, time_info, status)` push callbacks (`paInt16`, `paFloat32`, `paInt24`, `paInt32`). | <CapabilityBadge status="planned" /> |
-| **`SoundDeviceInputStreamAdapter` / `RawInputStream` / `rec()`** | `python-sounddevice` | Pull `(np.ndarray, overflowed)` & push `cb(indata, frames, time, CallbackFlags)` (`CallbackStop` / `CallbackAbort`) in 2D `(frames, channels)`. | <CapabilityBadge status="planned" /> |
-| **`SoundCardRecorderAdapter`** | `SoundCard` (`include_loopback=True` migrators) | `rec.record(numframes=None \| int) -> np.ndarray` (`float32` 2D) + `rec.flush()`. | <CapabilityBadge status="planned" /> |
-| **`SpeechRecognitionAudioSource`** | `speech_recognition` (`Recognizer.listen` / `listen_in_background`) | Drop-in `sr.AudioSource` yielding `16 kHz` mono `int16` chunks with zero `PyAudio` install required. | <CapabilityBadge status="planned" /> |
-| **Sliding-Window Whisper / VAD Helpers** | `faster-whisper`, Silero VAD | 1D `16 kHz` `float32` frame windowing & overlap-stride iterator. | <CapabilityBadge status="planned" /> |
+<CardGrid>
+  <LinkCard
+    title="PyAudio & PyAudioWPatch Guide"
+    description="Cross-OS get_default_wasapi_loopback(), single-app Stream.read, push stream_callback, and [Mic + App] mixing."
+    href="/capture-system-or-process-audio/adapters/pyaudio-and-pyaudiowpatch/"
+  />
+  <LinkCard
+    title="python-sounddevice Guide"
+    description="2D (frames, channels) InputStream, CallbackFlags & CallbackStop, zero-NumPy RawInputStream (int24), and rec()/wait()."
+    href="/capture-system-or-process-audio/adapters/sounddevice/"
+  />
+  <LinkCard
+    title="SoundCard Guide"
+    description="Cross-OS include_loopback=True (including macOS), app_microphone, record(N) vs record(None) + flush(), and channel maps."
+    href="/capture-system-or-process-audio/adapters/soundcard/"
+  />
+  <LinkCard
+    title="SpeechRecognition Guide"
+    description="Drop-in AudioSource (Microphone, LoopbackSource, make_audio_source) for Recognizer.listen with zero PyAudio install."
+    href="/capture-system-or-process-audio/adapters/speech-recognition/"
+  />
+  <LinkCard
+    title="Whisper, VAD, PvRecorder & PyAV"
+    description="16 kHz 1D float32 sliding windows (sync & async), 512-frame Silero VadStream, PvRecorder, and PyAV AudioFrames."
+    href="/capture-system-or-process-audio/adapters/whisper-and-live-stt/"
+  />
+  <LinkCard
+    title="Adapters API Reference (69 Symbols)"
+    description="Auto-generated signatures, properties, and constants for all 5 capture_system_or_process_audio.adapters modules."
+    href="/capture-system-or-process-audio/reference/python/adapters/"
+  />
+</CardGrid>
 
 ---
 
-### Planned `Node.js / TypeScript / Electron` SDK (`napi-rs`) :badge[Planned]{variant=caution}
+## Part 3 — Planned `Node.js / TypeScript / Electron` SDK (`napi-rs`) :badge[Planned]{variant=caution}
+
+<Aside type="caution" title="Roadmap Notice — Node.js / TypeScript SDK">
+The Python `adapters.*` modules above ship today in `capture-system-or-process-audio`. The **`Node.js / TypeScript / Electron` (`napi-rs`)** package below remains **Planned** for a dedicated `Node-API` release track.
+</Aside>
 
 Desktop AI meeting copilots, voice agents (`@livekit/rtc-node`, OpenAI Realtime, Deepgram, `@huggingface/transformers`), and `@discordjs/voice` relays in Electron and Node.js face acute gaps today: Electron's `desktopCapturer` cannot isolate external apps (`Zoom`, `Spotify`) and silently returns dead `'ended'` tracks on macOS TCC failure, while popular npm mic packages spawn external `sox`/`arecord` CLIs.
 

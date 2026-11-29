@@ -43,7 +43,7 @@ Every SDK exposes the same core building blocks. Use the decision tables below t
             view = memoryview(block)  # PEP 3118 zero-copy read-only view
 
     # Pattern B — Zero-allocation read_into (0 steady-state heap allocs, safe on 3.14t/3.15t -Xgil=0):
-    conv = cspa.OutputConverter(rate=48000, channels=2, sample_format="i16")
+    conv = cspa.OutputConverter(rate=48000, channels=2, sample_format=cspa.SampleType.I16)  # or "i16"
     with cspa.capture(cspa.default_output(), output_converter=conv, silence_on_idle=True) as stream:
         reusable = bytearray(480 * 2 * 2)
         into_res = stream.read_into(reusable, frames=480, timeout_ms=200)

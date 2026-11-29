@@ -2,7 +2,12 @@ import os, pathlib, shutil, subprocess, tarfile, tempfile, textwrap, zipfile
 
 from cmake_version import generate_cmake_version
 from config import PYTHON_SPECS, ROOT_LICENSE_FILES
-from consumer_smoke import cmake_configure_args, run_packaged_consumers
+from consumer_smoke import (
+    PYTHON_WHEEL_SMOKE_CODE,
+    cmake_configure_args,
+    run_packaged_consumers,
+    verify_wheel_archive_entries,
+)
 from python_wheels import build_release_wheels, smoke_cases
 
 root = pathlib.Path(".").resolve()
@@ -54,59 +59,14 @@ wheels = build_release_wheels(maturin_common, wheels_dir, python_executables, pl
 
 for whl in wheels.values():
     with zipfile.ZipFile(whl, "r") as zf:
-        names = zf.namelist()
-        assert any(n.endswith("README.md") for n in names), f"Missing README.md in {whl.name}"
-        assert any(
-            n.endswith("THIRD_PARTY_NOTICES.md") for n in names
-        ), f"Missing THIRD_PARTY_NOTICES.md in {whl.name}"
-
-smoke_code = """
-import capture_system_or_process_audio as cspa
-import pathlib, sys, sysconfig, threading, warnings
-
-pkg = pathlib.Path(cspa.__file__).resolve().parent
-assert (pkg / "py.typed").is_file() and (pkg / "__init__.pyi").is_file() and (pkg / "__main__.py").is_file()
-stub = (pkg / "__init__.pyi").read_text(encoding="utf-8")
-assert "Incomplete" not in stub and "typing_extensions" not in stub
-
-gil_dis = int(sysconfig.get_config_var("Py_GIL_DISABLED") or 0)
-if gil_dis == 1:
-    assert sys._is_gil_enabled() is False
-
-ext = getattr(cspa, "capture_system_or_process_audio", cspa)
-mgr = ext._synthetic_mixed_demo(sample_format="f32", clamp_f32=True)
-out = mgr.read(480, 50, None)
-assert out.frames == 480 and out.reason is cspa.PartialReason.COMPLETE
-mv = memoryview(out.blocks[0])
-assert mv.readonly and mv.shape == (480, 2)
-mv.release()
-mgr.stop(cspa.StopMode.ABORT)
-assert mgr.wait_cleanup()
-
-if gil_dis == 1:
-    barrier = threading.Barrier(8)
-    errs = []
-    def worker():
-        try:
-            barrier.wait(timeout=10.0)
-            for _ in range(8):
-                m = ext._synthetic_segmented_demo()
-                dst = bytearray(16)
-                r = m.read_into(dst, 2, 0, None)
-                assert r.copy_bytes == 16
-                m.stop(cspa.StopMode.ABORT)
-        except BaseException as exc:
-            errs.append(repr(exc))
-    ts = [threading.Thread(target=worker) for _ in range(8)]
-    for t in ts: t.start()
-    for t in ts: t.join(timeout=15.0)
-    assert not errs, errs
-"""
+        verify_wheel_archive_entries(zf.namelist(), whl.name)
 
 with tempfile.TemporaryDirectory(prefix="cspa-wheel-smoke-") as tmp_str:
     tmp = pathlib.Path(tmp_str)
     smoke_py = tmp / "smoke.py"
-    smoke_py.write_text(textwrap.dedent(smoke_code).strip() + "\n", encoding="utf-8")
+    smoke_py.write_text("import os\n" + textwrap.dedent(PYTHON_WHEEL_SMOKE_CODE).strip() + "\n", encoding="utf-8")
+    smoke_env = os.environ.copy()
+    smoke_env["CSPA_EXPECT_NO_NUMPY"] = "1"
     for index, (_, py_exe, whl_path, free_threaded) in enumerate(smoke_cases(wheels, python_executables)):
         venv_dir = tmp / f"venv-{index}"
         subprocess.run(["uv", "venv", "--python", py_exe, str(venv_dir)], check=True)
@@ -120,7 +80,7 @@ with tempfile.TemporaryDirectory(prefix="cspa-wheel-smoke-") as tmp_str:
             check=True,
         )
         run_args = [str(vpy), "-X", "gil=0", str(smoke_py)] if free_threaded else [str(vpy), str(smoke_py)]
-        subprocess.run(run_args, check=True)
+        subprocess.run(run_args, env=smoke_env, check=True)
 
 # 2. Build, stage, and CMake-verify C/C++ FFI SDK bundle:
 subprocess.run(

@@ -671,22 +671,23 @@ class TestMinimalPythonSlice(unittest.TestCase):
             self.assertEqual(mgr.active_reader_count, 0)
 
             # Explicit caller Cancellation token also wakes read_async(timeout_ms=5000) in < 10 ms.
+            mgr2 = cspa._synthetic_waiting_demo()
             tok = cspa.Cancellation()
-            tok_task = asyncio.create_task(mgr.read_async(64, 5000, tok))
+            tok_task = asyncio.create_task(mgr2.read_async(64, 5000, tok))
             await asyncio.sleep(0.015)
-            wakeups_before = cspa._synthetic_park_wakeups(mgr)
+            wakeups_before = cspa._synthetic_park_wakeups(mgr2)
             t_tok0 = time.perf_counter()
             tok.cancel()
             tok_out = await tok_task
             tok_ms = (time.perf_counter() - t_tok0) * 1000.0
             self.assertIs(tok_out.reason, cspa.PartialReason.CANCELLED)
             self.assertLess(tok_ms, 10.0, f"read_async Cancellation.cancel() took {tok_ms:.2f} ms")
-            self.assertLessEqual(cspa._synthetic_park_wakeups(mgr) - wakeups_before, 1)
+            self.assertLessEqual(cspa._synthetic_park_wakeups(mgr2) - wakeups_before, 1)
 
             await ticker_task
             self.assertGreaterEqual(len(ticks), 3)
 
-            async with mgr:
+            async with mgr, mgr2:
                 pass
 
             mgr_iter = cspa._synthetic_retention_demo()

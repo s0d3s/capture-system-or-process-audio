@@ -368,7 +368,336 @@ def build_python_ref_pages(workspace_root: pathlib.Path) -> dict[str, str]:
         "python/streams-and-planning.mdx": "\n".join(p3).rstrip() + "\n",
         "python/mixing-and-conversion.mdx": "\n".join(p4).rstrip() + "\n",
         "python/permissions-and-enums.mdx": "\n".join(p5).rstrip() + "\n",
+        **build_python_adapters_ref_page(workspace_root),
     }
+
+
+# ---------------------------------------------------------------------------
+# 1b. Python Drop-In Ecosystem Adapters (`adapters/*.py`) Parser & Renderer
+# ---------------------------------------------------------------------------
+
+ADAPTER_MODULE_META: dict[str, tuple[str, str, str]] = {
+    "pyaudio": (
+        "PyAudio & PyAudioWPatch Adapter (`adapters.pyaudio`)",
+        "/capture-system-or-process-audio/adapters/pyaudio-and-pyaudiowpatch/",
+        "Drop-in `PyAudio` / `PyAudioWPatch` compatibility layer (`PyAudio`, `Stream`, `get_default_wasapi_loopback`, `pa*` constants) backed by cross-OS `ManagedStream`.",
+    ),
+    "sounddevice": (
+        "python-sounddevice Adapter (`adapters.sounddevice`)",
+        "/capture-system-or-process-audio/adapters/sounddevice/",
+        "Drop-in `sounddevice` input layer (`InputStream`, `RawInputStream`, `rec`, `wait`, `stop`, `CallbackFlags`, `query_devices`) with 2D `(frames, channels)` NumPy & zero-NumPy `int24` buffer support.",
+    ),
+    "soundcard": (
+        "SoundCard Adapter (`adapters.soundcard`)",
+        "/capture-system-or-process-audio/adapters/soundcard/",
+        "Drop-in `soundcard` loopback & app-isolation layer (`default_microphone`, `get_microphone(..., include_loopback=True)`, `app_microphone`, `process_microphone`, `Microphone`, `Recorder`).",
+    ),
+    "speech_recognition": (
+        "SpeechRecognition AudioSource Adapter (`adapters.speech_recognition`)",
+        "/capture-system-or-process-audio/adapters/speech-recognition/",
+        "Zero-`PyAudio` `speech_recognition.AudioSource` implementation (`Microphone`, `LoopbackSource`, `CspaAudioSource`, `make_audio_source`) for `Recognizer.listen` and `listen_in_background`.",
+    ),
+    "stt": (
+        "Whisper, VAD, PvRecorder & PyAV Helpers (`adapters.stt`)",
+        "/capture-system-or-process-audio/adapters/whisper-and-live-stt/",
+        "1D `16 kHz` `float32` sliding-window streams (`WhisperStream`, `iter_whisper_chunks`, `aiter_whisper_chunks`), fixed-frame `VadStream`, zero-NumPy `PvRecorder`, and `PyAV` frame converters.",
+    ),
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class PyAdapterModuleInfo:
+    mod_name: str
+    exports: list[str]
+    constants: list[tuple[str, str, str]]  # (name, annotation_or_kind, value_repr)
+    aliases: list[tuple[str, str]]  # (alias_name, target_name)
+    functions: list[tuple[str, str, str]]  # (name, doc_first_para, signature)
+    classes: list[tuple[PyClassInfo, str]]  # (class_info, doc_first_para)
+
+
+def _first_doc_paragraph(node: ast.AST) -> str:
+    raw = ast.get_docstring(node)  # type: ignore[arg-type]
+    if not raw:
+        return ""
+    para = raw.strip().split("\n\n", 1)[0]
+    joined = " ".join(line.strip() for line in para.splitlines() if line.strip())
+    return re.sub(r"``([^`]+)``", r"`\1`", joined)
+
+
+def _strip_private_test_params(args: ast.arguments) -> ast.arguments:
+    """Omit internal `_*` dependency-injection hooks (e.g. `_stream_factory`, `_table`) from public synopses."""
+    pos_total = list(args.posonlyargs) + list(args.args)
+    n_non_default = len(pos_total) - len(args.defaults)
+    paired_pos: list[tuple[ast.arg, ast.expr | None, bool]] = []
+    for idx, arg in enumerate(pos_total):
+        default = args.defaults[idx - n_non_default] if idx >= n_non_default else None
+        is_posonly = idx < len(args.posonlyargs)
+        if idx == 0 and arg.arg in ("self", "cls"):
+            paired_pos.append((arg, default, is_posonly))
+        elif not arg.arg.startswith("_"):
+            paired_pos.append((arg, default, is_posonly))
+
+    # Once a parameter has a default, subsequent positional parameters must also have defaults;
+    # in Python AST all defaulted positional params always trail non-defaulted ones.
+    new_posonly = [a for a, _, po in paired_pos if po]
+    new_args = [a for a, _, po in paired_pos if not po]
+    new_defaults = [d for _, d, _ in paired_pos if d is not None]
+
+    new_kwonly: list[ast.arg] = []
+    new_kw_defaults: list[ast.expr | None] = []
+    for kw_arg, kw_def in zip(args.kwonlyargs, args.kw_defaults):
+        if not kw_arg.arg.startswith("_"):
+            new_kwonly.append(kw_arg)
+            new_kw_defaults.append(kw_def)
+
+    return ast.arguments(
+        posonlyargs=new_posonly,
+        args=new_args,
+        vararg=args.vararg,
+        kwonlyargs=new_kwonly,
+        kw_defaults=new_kw_defaults,
+        kwarg=args.kwarg,
+        defaults=new_defaults,
+    )
+
+
+def _format_adapter_func_sig(
+    node: ast.FunctionDef | ast.AsyncFunctionDef,
+    *,
+    drop_self: bool = False,
+) -> str:
+    cleaned_args = _strip_private_test_params(node.args)
+    fn_copy = ast.fix_missing_locations(
+        ast.FunctionDef(
+            name=node.name,
+            args=cleaned_args,
+            body=[ast.Expr(value=ast.Constant(value=...))],
+            decorator_list=[],
+            returns=node.returns,
+            type_params=getattr(node, "type_params", []),
+        )
+    )
+    raw = ast.unparse(fn_copy)
+    header = raw.splitlines()[0].rstrip(":")
+    if isinstance(node, ast.AsyncFunctionDef):
+        header = "async " + header
+    if drop_self:
+        header = re.sub(r"\((?:self|cls),\s*/,\s*", "(", header)
+        header = re.sub(r"\((?:self|cls),\s*/\)", "()", header)
+        header = re.sub(r"\((?:self|cls),\s*", "(", header)
+        header = re.sub(r"\((?:self|cls)\)", "()", header)
+    return header
+
+
+def parse_python_adapter_module(mod_path: pathlib.Path) -> PyAdapterModuleInfo:
+    tree = ast.parse(mod_path.read_text(encoding="utf-8"))
+    exports: list[str] = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id == "__all__" and isinstance(node.value, (ast.List, ast.Tuple)):
+                    exports = [
+                        elt.value
+                        for elt in node.value.elts
+                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                    ]
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "__all__":
+            if isinstance(node.value, (ast.List, ast.Tuple)):
+                exports = [
+                    elt.value
+                    for elt in node.value.elts
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                ]
+
+    export_set = set(exports)
+    class_defs: dict[str, tuple[PyClassInfo, str]] = {}
+    func_defs: dict[str, tuple[str, str, str]] = {}
+    constants: list[tuple[str, str, str]] = []
+    aliases: list[tuple[str, str]] = []
+
+    # First pass: collect all top-level class names so class aliases (`AudioSource = CspaAudioSource`) are recognized
+    all_class_names = {n.name for n in tree.body if isinstance(n, ast.ClassDef)}
+
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name in export_set:
+            doc_summary = _first_doc_paragraph(node)
+            ctors: list[str] = []
+            props: list[tuple[str, str]] = []
+            methods: list[tuple[str, str]] = []
+
+            for item in node.body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    decos = {ast.unparse(d) for d in item.decorator_list}
+                    if any(d.endswith(".setter") or d.endswith(".deleter") for d in decos):
+                        continue
+                    if item.name in ("__init__", "__new__"):
+                        sig = _format_adapter_func_sig(item, drop_self=True)
+                        sig = re.sub(r"^def __(?:init|new)__\(", f"class {node.name}(", sig)
+                        sig = re.sub(r"\)\s*->\s*None$", ")", sig)
+                        ctors.append(sig)
+                    elif "property" in decos:
+                        ret = ast.unparse(item.returns) if item.returns else "Any"
+                        props.append((item.name, ret))
+                    elif item.name in ("__enter__", "__aenter__", "__iter__", "__aiter__", "__bool__"):
+                        methods.append((item.name, _format_adapter_func_sig(item, drop_self=True)))
+                    elif not item.name.startswith("_"):
+                        is_static = "staticmethod" in decos
+                        is_cls = "classmethod" in decos
+                        prefix = "@staticmethod\n" if is_static else ("@classmethod\n" if is_cls else "")
+                        methods.append(
+                            (item.name, prefix + _format_adapter_func_sig(item, drop_self=not is_static))
+                        )
+
+            class_defs[node.name] = (
+                PyClassInfo(
+                    name=node.name,
+                    is_enum=False,
+                    constructors=ctors,
+                    properties=props,
+                    methods=methods,
+                    enum_members=[],
+                ),
+                doc_summary,
+            )
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in export_set:
+            func_defs[node.name] = (
+                node.name,
+                _first_doc_paragraph(node),
+                _format_adapter_func_sig(node, drop_self=False),
+            )
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id in export_set:
+            cname = node.target.id
+            ann = ast.unparse(node.annotation)
+            val = ast.unparse(node.value) if node.value is not None else "..."
+            if isinstance(node.value, ast.Name) and node.value.id in all_class_names:
+                aliases.append((cname, node.value.id))
+            else:
+                constants.append((cname, ann, val))
+        elif isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id in export_set:
+                    cname = t.id
+                    if isinstance(node.value, ast.Name) and node.value.id in all_class_names:
+                        aliases.append((cname, node.value.id))
+                    else:
+                        constants.append((cname, "Final", ast.unparse(node.value)))
+
+    ordered_classes = [class_defs[k] for k in exports if k in class_defs]
+    ordered_funcs = [func_defs[k] for k in exports if k in func_defs]
+
+    return PyAdapterModuleInfo(
+        mod_name=mod_path.stem,
+        exports=exports,
+        constants=constants,
+        aliases=aliases,
+        functions=ordered_funcs,
+        classes=ordered_classes,
+    )
+
+
+def build_python_adapters_ref_page(workspace_root: pathlib.Path) -> dict[str, str]:
+    adapters_dir = (
+        workspace_root
+        / "crates"
+        / "capture-python"
+        / "python"
+        / "capture_system_or_process_audio"
+        / "adapters"
+    )
+    preferred_order = list(ADAPTER_MODULE_META.keys())
+    discovered = sorted(
+        p.stem for p in adapters_dir.glob("*.py") if p.is_file() and not p.name.startswith("_")
+    )
+    ordered_mods = [m for m in preferred_order if m in discovered] + [
+        m for m in discovered if m not in preferred_order
+    ]
+    parsed_mods = [parse_python_adapter_module(adapters_dir / f"{m}.py") for m in ordered_mods]
+    total_exports = sum(len(m.exports) for m in parsed_mods)
+
+    lines = [
+        _frontmatter(
+            "Python API — Drop-In Ecosystem Adapters",
+            f"Complete API reference for capture_system_or_process_audio.adapters ({len(parsed_mods)} modules, {total_exports} exported symbols across pyaudio, sounddevice, soundcard, speech_recognition, and stt).",
+        ),
+        "Source of truth: [`capture_system_or_process_audio/adapters/`](https://github.com/s0d3s/capture-system-or-process-audio/tree/main/crates/capture-python/python/capture_system_or_process_audio/adapters) (`0` mandatory third-party dependencies; `Py_MOD_GIL_NOT_USED` free-threading safe on Python `3.11`–`3.15t`).\n",
+        "All 5 adapter submodules are lazily loaded via PEP 562 (`import capture_system_or_process_audio.adapters.<module>` or `from capture_system_or_process_audio import adapters`) and enforce four shared invariants:\n",
+        "1. **Safe Silent-Loopback Defaults:** `silence_on_idle=True` (`idle_grace_ns=30_000_000`) is enabled by default so blocking reads never deadlock when speakers or target apps go quiet.\n",
+        "2. **Side-Effect-Free Construction:** Opening/constructing an inactive stream validates formats & plans via `CaptureRequest.inspect()` (`0` OS audio handles) until `.start()`, `with`, or the first pull read.\n",
+        "3. **Zero-Intermediate-Copy Exact Framing:** `ExactFrameBuffer` writes directly into caller buffers via `ManagedStream.read_into(...)` (`0` intermediate PCM copies on the fast path).\n",
+        "4. **Explicit Capability Errors:** Unsupported scopes or OS versions raise typed errors (`CapabilityError` / `PlanError`) and never silently fall back to full-system audio.\n",
+        "## Adapter Modules Overview\n",
+        "| Submodule | Exported Symbols (`__all__`) | Usage Manual |",
+        "| --- | :---: | --- |",
+    ]
+
+    for m in parsed_mods:
+        title, guide_href, _ = ADAPTER_MODULE_META.get(
+            m.mod_name,
+            (f"`adapters.{m.mod_name}`", "/capture-system-or-process-audio/adapters/overview/", ""),
+        )
+        clean_guide_label = title.split(" (`")[0]
+        lines.append(
+            f"| `capture_system_or_process_audio.adapters.{m.mod_name}` | `{len(m.exports)}` | [{clean_guide_label}]({guide_href}) |"
+        )
+    lines.append("")
+
+    for m in parsed_mods:
+        title, guide_href, summary = ADAPTER_MODULE_META.get(
+            m.mod_name,
+            (
+                f"Adapter Module (`adapters.{m.mod_name}`)",
+                "/capture-system-or-process-audio/adapters/overview/",
+                f"Drop-in `{m.mod_name}` adapter module.",
+            ),
+        )
+        lines.append(f"---\n\n## {title}\n")
+        lines.append(f"{summary} See the [step-by-step guide]({guide_href}) for runnable examples.\n")
+        lines.append(
+            _ignore_code_block(
+                "python",
+                f"import capture_system_or_process_audio.adapters.{m.mod_name} as {m.mod_name}",
+            )
+        )
+
+        if m.classes or m.aliases:
+            for cls_info, cls_doc in m.classes:
+                lines.append(f"### `{m.mod_name}.{cls_info.name}`\n")
+                if cls_doc:
+                    lines.append(f"{cls_doc}\n")
+                if cls_info.constructors:
+                    lines.append(_ignore_code_block("python", "\n".join(cls_info.constructors)))
+                if cls_info.properties:
+                    lines.append("| Property | Type |")
+                    lines.append("| --- | --- |")
+                    for pname, ptype in cls_info.properties:
+                        lines.append(f"| `{pname}` | `{_md_escape_table(ptype)}` |")
+                    lines.append("")
+                if cls_info.methods:
+                    lines.append(_ignore_code_block("python", "\n".join(sig for _, sig in cls_info.methods)))
+
+            for alias_name, target_name in m.aliases:
+                lines.append(f"### `{m.mod_name}.{alias_name}`\n")
+                lines.append(f"Public drop-in class alias for `{m.mod_name}.{target_name}`.\n")
+                lines.append(_ignore_code_block("python", f"{alias_name} = {target_name}"))
+
+        if m.functions:
+            for fn_name, fn_doc, fn_sig in m.functions:
+                lines.append(f"### `{m.mod_name}.{fn_name}`\n")
+                if fn_doc:
+                    lines.append(f"{fn_doc}\n")
+                lines.append(_ignore_code_block("python", fn_sig))
+
+        if m.constants:
+            lines.append(f"### `{m.mod_name}` Constants & Module Singletons\n")
+            lines.append("| Symbol | Type | Value |")
+            lines.append("| --- | --- | --- |")
+            for cname, cann, cval in m.constants:
+                lines.append(
+                    f"| `{cname}` | `{_md_escape_table(cann)}` | `{_md_escape_table(cval)}` |"
+                )
+            lines.append("")
+
+    return {"python/adapters.mdx": "\n".join(lines).rstrip() + "\n"}
 
 
 # ---------------------------------------------------------------------------

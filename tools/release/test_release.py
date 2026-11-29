@@ -12,7 +12,13 @@ from unittest import mock
 
 from cmake_version import generate_cmake_version
 from config import DEFAULT_RETENTION_DAYS, HOST_PYTHON, PUBLISHED_CRATES, PYTHON_SPECS, PYTHON_WHEELS, RELEASE_CARGO_MANIFESTS, ROOT_LICENSE_FILES, TARGETS, WHEEL_TAGS, matrix_json
-from consumer_smoke import cmake_configure_args, run_packaged_consumers
+from consumer_smoke import (
+    EXPECTED_ADAPTER_FILES,
+    PYTHON_WHEEL_SMOKE_CODE,
+    cmake_configure_args,
+    run_packaged_consumers,
+    verify_wheel_archive_entries,
+)
 from python_wheels import build_release_wheels, build_wheels, smoke_cases
 
 SCRIPTS = pathlib.Path(__file__).resolve().parent
@@ -471,6 +477,31 @@ class ReleaseTests(unittest.TestCase):
         template = SCRIPTS.parent.parent / "crates/capture-ffi/cmake/CspaConfigVersion.cmake.in"
         with self.assertRaisesRegex(ValueError, "Invalid Cargo package version"):
             generate_cmake_version(manifest, template, self.root / "version.cmake")
+
+    def test_python_wheel_archive_and_adapter_smoke_contract(self):
+        valid_entries = [
+            "capture_system_or_process_audio/__init__.py",
+            "capture_system_or_process_audio/__init__.pyi",
+            "capture_system_or_process_audio/__main__.py",
+            "capture_system_or_process_audio/py.typed",
+            *EXPECTED_ADAPTER_FILES,
+            "capture_system_or_process_audio-1.4.0.dist-info/README.md",
+            "capture_system_or_process_audio-1.4.0.dist-info/THIRD_PARTY_NOTICES.md",
+            "capture_system_or_process_audio-1.4.0.dist-info/METADATA",
+        ]
+        verify_wheel_archive_entries(valid_entries, "test.whl")
+
+        missing_adapter = [e for e in valid_entries if not e.endswith("adapters/stt.py")]
+        with self.assertRaisesRegex(AssertionError, "adapters/stt.py"):
+            verify_wheel_archive_entries(missing_adapter, "test.whl")
+
+        with self.assertRaisesRegex(AssertionError, "bytecode cache"):
+            verify_wheel_archive_entries(
+                [*valid_entries, "capture_system_or_process_audio/adapters/__pycache__/stt.cpython-315.pyc"],
+                "test.whl",
+            )
+
+        compile("import os\n" + PYTHON_WHEEL_SMOKE_CODE, "<wheel_smoke>", "exec")
 
 
 if __name__ == "__main__":

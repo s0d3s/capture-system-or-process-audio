@@ -1,6 +1,6 @@
 [package]
 name = "capture-system-or-process-audio-windows"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT OR Apache-2.0"
@@ -24,7 +24,7 @@ targets = ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
 [workspace]
 
 [dependencies]
-capture-system-or-process-audio-core = { version = "1.4.0", path = "../capture-core" }
+capture-system-or-process-audio-core = { version = "1.4.1", path = "../capture-core" }
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "=0.62.2"

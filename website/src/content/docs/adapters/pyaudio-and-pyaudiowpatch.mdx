@@ -1,0 +1,164 @@
+---
+title: PyAudio & PyAudioWPatch Drop-In Adapter
+description: Drop-in PyAudio and PyAudioWPatch compatibility adapter for cross-platform speaker loopback, single-app isolation, push callbacks, and live mic mixing.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+`capture_system_or_process_audio.adapters.pyaudio` lets existing **`pyaudio`** and **`PyAudioWPatch`** scripts run across **Windows 10/11**, **Linux** (`PipeWire` / `PulseAudio`), and **macOS** (`Core Audio` / `ScreenCaptureKit`) with a **1-line import swap** — no PortAudio C headers, no silent-speaker deadlocks, and optional `target=` upgrades for single-app isolation or `[Microphone + App]` mixing.
+
+```python title="import_swap.py"
+# Replace `import pyaudiowpatch as pyaudio` (or `import pyaudio`) with:
+import capture_system_or_process_audio.adapters.pyaudio as pyaudio
+
+with pyaudio.PyAudio() as p:
+    loopback = p.get_default_wasapi_loopback()  # Works on Windows, Linux & macOS!
+    print("Default loopback endpoint:", loopback["name"], "@", loopback["defaultSampleRate"], "Hz")
+```
+
+---
+
+## Behavioral Fidelity & Loopback Upgrades
+
+| Behavior | Legacy `PyAudio` / `PyAudioWPatch` | `cspa.adapters.pyaudio` |
+| --- | --- | --- |
+| **`get_default_wasapi_loopback()`** | Windows WASAPI only | Cross-OS (`WASAPI`, `PipeWire` / `PulseAudio`, `Core Audio`) + `Follow` default tracking |
+| **Silent speakers during `stream.read(N)`** | Blocks forever (`0` WASAPI packets) | Returns wall-clock silence (`silence_on_idle=True` default) so loops never stall |
+| **Single-app or `[Mic + App]` capture** | Impossible in PortAudio | Pass `target=cspa.find_app("Zoom")` or `target=[cspa.microphone(), cspa.find_app("Teams")]` |
+| **`open(..., start=False)`** | Opens PortAudio C stream handle immediately | Side-effect-free `CaptureRequest.inspect()` validation (`0` OS audio handles until `start_stream()`) |
+| **Overflow handling** | Raises `OSError(errno=-9981)` (`paInputOverflowed`) | Raises `OSError(paInputOverflowed, ...)` when `exception_on_overflow=True`, or suppresses cleanly when `False` (non-fatal by default unless `close_on_overflow_exception=True`) |
+| **Sample formats** | `paFloat32`, `paInt32`, `paInt24`, `paInt16`, `paInt8`, `paUInt8` | Full parity (`paFloat32`/`paInt32`/`paInt24`/`paInt16` converted in Rust; `paInt8`/`paUInt8` derived from TPDF-dithered `I16`) |
+
+<Aside type="tip" title="4-Byte Width Convention (get_format_from_width)">
+Matching upstream `PyAudio`, `pyaudio.get_format_from_width(4)` returns **`paFloat32`** (`1`), while `get_format_from_width(3)` returns **`paInt24`** (`4`) and `get_format_from_width(2)` returns **`paInt16`** (`8`). Request `pyaudio.paInt32` (`2`) explicitly when 32-bit signed integers are needed.
+</Aside>
+
+---
+
+## Recipe 1 — Zero-Rewrite `PyAudioWPatch` Loopback Across Windows, Linux & macOS
+
+Existing `PyAudioWPatch` code using `get_default_wasapi_loopback()` or `get_loopback_device_info_generator()` runs unchanged on all three operating systems:
+
+```python title="pyaudiowpatch_loopback.py"
+import capture_system_or_process_audio.adapters.pyaudio as pyaudio
+
+with pyaudio.PyAudio() as p:
+    loopback = p.get_default_wasapi_loopback()
+
+    with p.open(
+        format=pyaudio.paInt16,
+        channels=int(loopback["maxInputChannels"]) or 2,
+        rate=int(loopback["defaultSampleRate"]),
+        input=True,
+        input_device_index=loopback["index"],
+        frames_per_buffer=1024,
+    ) as stream:
+        # Exact 1024 frames returned even when no audio is playing on the desktop:
+        pcm_bytes = stream.read(1024, exception_on_overflow=False)
+        print(f"Captured {len(pcm_bytes)} bytes from {loopback['name']}")
+```
+
+---
+
+## Recipe 2 — Isolate a Single Application (`target=cspa.find_app(...)`)
+
+Keep your existing `Stream.read(num_frames)` consumer loop while narrowing capture from the entire desktop to a single application tree:
+
+```python title="pyaudio_app_isolation.py"
+import capture_system_or_process_audio as cspa
+import capture_system_or_process_audio.adapters.pyaudio as pyaudio
+
+with pyaudio.PyAudio() as p:
+    # Isolate Zoom (or fall back explicitly if you choose — CSPA never silently broadens scope):
+    apps = [a for a in cspa.applications() if a.name and "zoom" in a.name.lower()]
+    capture_target = apps[0] if apps else cspa.default_output()
+
+    stream = p.open(
+        format=pyaudio.paInt16,
+        channels=1,
+        rate=16000,
+        input=True,
+        frames_per_buffer=1024,
+        target=capture_target,
+    )
+    try:
+        chunk = stream.read(1024, exception_on_overflow=False)
+        assert len(chunk) == 1024 * 2  # 1024 mono 16-bit samples
+    finally:
+        stream.stop_stream()
+        stream.close()
+```
+
+---
+
+## Recipe 3 — Non-Blocking Push `stream_callback` (`paContinue` / `paComplete`)
+
+Push callbacks run on a dedicated Python worker thread off the OS real-time audio thread and receive `(in_data, frame_count, time_info, status_flags)` with standard `PyAudio` snake_case timing keys (`input_buffer_adc_time`, `current_time`, `output_buffer_dac_time`):
+
+```python title="pyaudio_stream_callback.py"
+import time
+import capture_system_or_process_audio as cspa
+import capture_system_or_process_audio.adapters.pyaudio as pyaudio
+
+captured_packets: list[bytes] = []
+
+
+def on_audio(
+    in_data: bytes | None,
+    frame_count: int,
+    time_info: dict[str, float],
+    status_flags: int,
+) -> tuple[bytes | None, int]:
+    if in_data is not None:
+        captured_packets.append(in_data)
+    if status_flags & pyaudio.paInputOverflow:
+        pass  # Ring-buffer drop telemetry surfaced via PortAudio flag
+    next_state = pyaudio.paComplete if len(captured_packets) >= 5 else pyaudio.paContinue
+    return (None, next_state)
+
+
+with pyaudio.PyAudio() as p:
+    stream = p.open(
+        format=pyaudio.paFloat32,
+        channels=2,
+        rate=48000,
+        input=True,
+        frames_per_buffer=480,
+        target=cspa.default_output(),
+        stream_callback=on_audio,
+    )
+    while stream.is_active():
+        time.sleep(0.01)
+    stream.close()
+```
+
+---
+
+## Recipe 4 — Live `[Microphone + Application]` Drift-Synced Mix
+
+Pass a list of `CaptureTarget`s to `target=` to mix microphone input and application audio inside Rust's `CspaMixer` before delivering `16 kHz` mono `paInt16` frames to `Stream.read`:
+
+```python title="pyaudio_mic_plus_app_mix.py"
+import wave
+import capture_system_or_process_audio as cspa
+import capture_system_or_process_audio.adapters.pyaudio as pyaudio
+
+with pyaudio.PyAudio() as p:
+    with wave.open("meeting_mix.wav", "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(p.get_sample_size(pyaudio.paInt16))
+        wf.setframerate(16000)
+
+        with p.open(
+            format=pyaudio.paInt16,
+            channels=1,
+            rate=16000,
+            input=True,
+            frames_per_buffer=1600,
+            target=[cspa.microphone(), cspa.default_output()],
+        ) as stream:
+            for _ in range(5):  # 0.5 s @ 100 ms chunks
+                wf.writeframes(stream.read(1600, exception_on_overflow=False))
+```
+
+See the [Python Drop-In Adapters API Reference](/capture-system-or-process-audio/reference/python/adapters/) for all `28` exported `adapters.pyaudio` symbols, or review the [Native SDK Migration Guide](/capture-system-or-process-audio/sdks/python/#3-migrating-from-pyaudiowpatch) if you want zero-copy `PcmBlock` access.

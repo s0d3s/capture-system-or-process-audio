@@ -28,7 +28,11 @@ Pick your language — your selection stays synced across every guide on this si
     app_target = apps[0].with_gain(0.9) if apps else cspa.default_output()
 
     # Mix default microphone + app into one 16 kHz mono float32 stream for Whisper / STT:
-    converter = cspa.OutputConverter(rate=16000, channels=1, sample_format="f32")
+    converter = cspa.OutputConverter(
+        rate=16000,
+        channels=1,
+        sample_format=cspa.SampleType.F32,  # or "f32"
+    )
 
     with cspa.capture(
         [cspa.microphone(), app_target],
@@ -174,8 +178,8 @@ Pick your language — your selection stays synced across every guide on this si
   <Card title="Drift-Synced Live Mixer & Resampler" icon="list-format">
     Combine `[microphone(), find_app("Zoom")]` via `CspaMixer` into one clock-drift-compensated PCM stream converted on the fly to `16 kHz` mono `f32`/`i16`, `44.1 kHz`, or `48 kHz` stereo.
   </Card>
-  <Card title="Honest 5-State OS Permissions" icon="approve-check-circle">
-    Preflight or prompt macOS TCC (`Microphone`, `SystemAudio`, `ScreenRecording`) and Windows `ConsentStore` / GPO with macOS missing-`Info.plist` `SIGABRT` protection.
+  <Card title="1-Line Drop-In Python Adapters" icon="approve-check-circle">
+    Swap one `import` line in existing `PyAudioWPatch` / `PyAudio`, `sounddevice`, `SoundCard`, `SpeechRecognition`, or `faster-whisper` / `PvRecorder` code to unlock cross-OS loopback, single-app isolation, and `[Mic + App]` mixing (`0` PortAudio C builds — [explore Adapters](/capture-system-or-process-audio/adapters/overview/)).
   </Card>
   <Card title="Zero-Allocation Real-Time Core" icon="star">
     Preallocated bounded slot pools perform **0 heap allocations** on warmed `read_into` loops across Rust, Free-Threaded Python `3.14t`/`3.15t` (`-Xgil=0`), C++17, and C11.
@@ -244,22 +248,22 @@ When a requested scope or capability is unsupported on the active OS or OS build
 
 ---
 
-## Planned: Drop-In Ecosystem `Adapters` & Node.js SDK :badge[Planned]{variant=caution}
+## Zero-Rewrite Drop-In Python `Adapters` & Roadmap
 
-<p><CapabilityBadge status="planned" /></p>
+<p><CapabilityBadge status="supported" label="Python Adapters Shipped" /> <CapabilityBadge status="planned" label="Node.js SDK Planned" /></p>
 
-The library connects directly to `NumPy` (`block.to_numpy(copy=False)`), `faster-whisper` (`16 kHz` mono `f32`), `wave`, `asyncio`, Rust, and C/C++. Planned additions include zero-rewrite drop-in compatibility `adapters` (`PyAudio`/`PyAudioWPatch`, `python-sounddevice`, `SoundCard`, `SpeechRecognition`, Whisper sliding-window streams) and `napi-rs` **Node.js / TypeScript / Electron** bindings.
+Already using `PyAudioWPatch`, `pyaudio`, `sounddevice`, `SoundCard`, `SpeechRecognition`, `faster-whisper`, or `PvRecorder`? Swap a single import line (`import capture_system_or_process_audio.adapters.<module>`) to gain cross-OS speaker loopback, silent-speaker stall protection (`silence_on_idle=True`), single-app isolation (`target=cspa.find_app("Zoom")`), and `[Mic + App]` mixing — while `napi-rs` **Node.js / TypeScript / Electron** bindings remain on the roadmap.
 
 <CardGrid>
+  <LinkCard
+    title="Drop-In Ecosystem Adapters (5 Modules)"
+    description="1-line import swaps for PyAudioWPatch, sounddevice, SoundCard, SpeechRecognition, and Whisper/VAD/PvRecorder."
+    href="/capture-system-or-process-audio/adapters/overview/"
+  />
   <LinkCard
     title="Overview & Architecture Manual"
     description="Explore the four-layer real-time architecture and explicit capability guarantees."
     href="/capture-system-or-process-audio/getting-started/overview/"
-  />
-  <LinkCard
-    title="Installation Across All 4 SDKs"
-    description="Set up Python 3.11-3.15t, Rust 1.88+, C++17 CMake, C11 FFI, or cspa-tui-demo."
-    href="/capture-system-or-process-audio/getting-started/installation/"
   />
   <LinkCard
     title="Interactive Studio Demo (cspa-tui-demo)"
@@ -268,7 +272,7 @@ The library connects directly to `NumPy` (`block.to_numpy(copy=False)`), `faster
   />
   <LinkCard
     title="Multi-SDK API Reference Hub"
-    description="Cross-language concordance for Python, Rust, C++17, and C11."
+    description="Cross-language concordance for Python (.pyi & adapters), Rust, C++17, and C11."
     href="/capture-system-or-process-audio/reference/"
   />
 </CardGrid>

@@ -16,7 +16,7 @@ import generate_sdk_refs as gen  # noqa: E402
 
 
 class GenerateSdkRefsTests(unittest.TestCase):
-    def test_generates_all_12_expected_mdx_pages_with_valid_frontmatter(self) -> None:
+    def test_generates_all_13_expected_mdx_pages_with_valid_frontmatter(self) -> None:
         pages = gen.generate_all_ref_pages(REPO_ROOT)
         self.assertEqual(
             set(pages),
@@ -26,6 +26,7 @@ class GenerateSdkRefsTests(unittest.TestCase):
                 "python/streams-and-planning.mdx",
                 "python/mixing-and-conversion.mdx",
                 "python/permissions-and-enums.mdx",
+                "python/adapters.mdx",
                 "rust/overview.mdx",
                 "rust/types-and-traits.mdx",
                 "cpp/classes-and-streams.mdx",
@@ -43,6 +44,26 @@ class GenerateSdkRefsTests(unittest.TestCase):
             assert m_desc is not None
             self.assertGreaterEqual(len(m_desc.group(1)), 40, rel)
             self.assertLessEqual(len(m_desc.group(1)), 180, rel)
+
+    def test_python_adapters_parser_covers_all_5_modules_and_strips_private_test_params(self) -> None:
+        adapters_dir = (
+            REPO_ROOT
+            / "crates"
+            / "capture-python"
+            / "python"
+            / "capture_system_or_process_audio"
+            / "adapters"
+        )
+        adapters_mdx = gen.build_python_adapters_ref_page(REPO_ROOT)["python/adapters.mdx"]
+        for mod_name in ("pyaudio", "sounddevice", "soundcard", "speech_recognition", "stt"):
+            info = gen.parse_python_adapter_module(adapters_dir / f"{mod_name}.py")
+            self.assertGreater(len(info.exports), 0, mod_name)
+            self.assertRegex(adapters_mdx, rf"\b{re.escape(mod_name)}\b")
+            for sym in info.exports:
+                self.assertRegex(adapters_mdx, rf"\b{re.escape(sym)}\b", f"Missing {mod_name}.{sym}")
+        self.assertNotIn("_stream_factory", adapters_mdx)
+        self.assertNotIn("_device_table", adapters_mdx)
+        self.assertNotIn("_table:", adapters_mdx)
 
     def test_python_parser_extracts_all_functions_classes_and_33_enums(self) -> None:
         funcs, classes = gen.parse_python_pyi(
@@ -114,7 +135,7 @@ class GenerateSdkRefsTests(unittest.TestCase):
             out = pathlib.Path(tmp_str)
             # Before generating, --check must detect missing files:
             missing = gen.sync_or_check_ref_pages(out, workspace_root=REPO_ROOT, check_only=True)
-            self.assertEqual(len(missing), 12)
+            self.assertEqual(len(missing), 13)
 
             # Generate once:
             diffs_write = gen.sync_or_check_ref_pages(out, workspace_root=REPO_ROOT, check_only=False)

@@ -1,0 +1,134 @@
+---
+title: python-sounddevice Drop-In Adapter
+description: Drop-in python-sounddevice adapter (InputStream, RawInputStream, rec, wait, query_devices) for 2D NumPy or raw int24 speaker loopback and per-app capture.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+`capture_system_or_process_audio.adapters.sounddevice` provides a drop-in input replacement for **`python-sounddevice`** (`InputStream`, `RawInputStream`, `rec`, `wait`, `stop`, `query_devices`, `CallbackFlags`, `CallbackStop`, `CallbackAbort`, `PortAudioError`, and `default`) — adding native speaker loopback, per-application isolation, and multi-source mixing across Windows, Linux, and macOS.
+
+```python title="sd_import_swap.py"
+# Replace `import sounddevice as sd` with:
+import capture_system_or_process_audio.adapters.sounddevice as sd
+
+devices = sd.query_devices(include_loopback=True)
+print(devices)
+```
+
+---
+
+## Key Guarantees for `sounddevice` Users
+
+1. **Strict 2D `(frames, channels)` NumPy Contract:** Matching `sounddevice.InputStream`, `.read(frames)` and `callback(indata, ...)` **always** deliver a C-contiguous 2D `(frames, channels)` `numpy.ndarray` — even when `channels=1` (`shape == (frames, 1)`).
+2. **Memory-Safe Callback Buffers (No CFFI Dangling Pointers):** Upstream `sounddevice` passes a borrowed PortAudio CFFI buffer into `callback(indata, ...)` that becomes invalid the instant the callback returns. In `cspa.adapters.sounddevice`, `indata` is backed by reference-counted Rust pool memory / owned NumPy buffers and remains safe to enqueue onto async queues without `.copy()`.
+3. **Zero-NumPy `RawInputStream` + Packed `int24`:** `RawInputStream` requires **zero `numpy` installation** and supports `dtype="int24"` (`samplesize == 3` packed little-endian signed 24-bit PCM) alongside `float32`, `int32`, `int16`, `int8`, and `uint8`.
+4. **Silent-Loopback Safety (`silence_on_idle=True`):** Blocking `stream.read(frames)` and `sd.rec(..., blocking=True)` never hang when speakers are idle.
+
+---
+
+## Recipe 1 — Blocking 2D `(frames, channels)` Pull (`InputStream.read`)
+
+```python title="sd_input_stream_pull.py"
+import capture_system_or_process_audio as cspa
+import capture_system_or_process_audio.adapters.sounddevice as sd
+
+# Capture system speakers (or pass target=cspa.find_app("Spotify") for single-app isolation):
+with sd.InputStream(
+    samplerate=48000,
+    channels=2,
+    dtype="float32",
+    blocksize=960,
+    target=cspa.default_output(),
+) as stream:
+    indata, overflowed = stream.read(960)
+    assert indata.shape == (960, 2)
+    print(f"Captured {indata.shape} ({indata.dtype}), overflowed={overflowed}")
+```
+
+---
+
+## Recipe 2 — Real-Time Push Callbacks (`CallbackFlags` & `CallbackStop`)
+
+Raise `sd.CallbackStop` inside `callback` for clean completion (invoking `finished_callback` when provided), or `sd.CallbackAbort` to abort immediately:
+
+```python title="sd_input_stream_callback.py"
+import threading
+import capture_system_or_process_audio as cspa
+import capture_system_or_process_audio.adapters.sounddevice as sd
+
+done = threading.Event()
+blocks_collected = 0
+
+
+def audio_callback(indata, frames: int, time_info, status: sd.CallbackFlags) -> None:
+    global blocks_collected
+    if status.input_overflow:
+        print("Warning:", status)
+    blocks_collected += 1
+    if blocks_collected >= 5:
+        raise sd.CallbackStop
+
+
+with sd.InputStream(
+    samplerate=16000,
+    blocksize=480,
+    channels=1,
+    dtype="float32",
+    target=cspa.default_output(),
+    callback=audio_callback,
+    finished_callback=done.set,
+):
+    done.wait(timeout=2.0)
+```
+
+---
+
+## Recipe 3 — Zero-NumPy `RawInputStream` with Packed 24-Bit PCM (`dtype="int24"`)
+
+`RawInputStream` works in minimal Python environments where `numpy` is not installed:
+
+```python title="sd_raw_int24.py"
+import capture_system_or_process_audio as cspa
+import capture_system_or_process_audio.adapters.sounddevice as sd
+
+with sd.RawInputStream(
+    samplerate=48000,
+    channels=2,
+    dtype="int24",
+    blocksize=480,
+    target=cspa.default_output(),
+) as raw_stream:
+    assert raw_stream.samplesize == 3
+    pcm_buf, overflowed = raw_stream.read(480)
+    raw_bytes = bytes(pcm_buf)  # 480 frames * 2 ch * 3 B = 2880 bytes
+    print(f"Read {len(raw_bytes)} bytes of packed 24-bit PCM (overflowed={overflowed})")
+```
+
+---
+
+## Recipe 4 — One-Liner Background Recording (`sd.rec` + `sd.wait`)
+
+`sd.rec(...)` starts capture in the background and fills either a newly allocated `(frames, channels)` array or a preallocated `out=` array; `sd.wait()` joins completion and returns the last `CallbackFlags`:
+
+```python title="sd_rec_and_wait.py"
+import capture_system_or_process_audio as cspa
+import capture_system_or_process_audio.adapters.sounddevice as sd
+
+# Record 0.25 s (4000 frames @ 16 kHz mono) from [Microphone + Default Speakers]:
+recording = sd.rec(
+    frames=4000,
+    samplerate=16000,
+    channels=1,
+    dtype="float32",
+    blocking=False,
+    target=[cspa.microphone(), cspa.default_output()],
+)
+status = sd.wait()
+print("Finished recording:", recording.shape, "status:", bool(status))
+```
+
+<Aside type="note" title="Module-Level Defaults (sd.default)">
+Just like `python-sounddevice`, you can configure `sd.default.samplerate = 16000`, `sd.default.channels = 1`, `sd.default.dtype = "int16"`, or `sd.default.blocksize = 512` once at startup and omit them from subsequent `InputStream` and `rec()` calls.
+</Aside>
+
+See the [Python Drop-In Adapters API Reference](/capture-system-or-process-audio/reference/python/adapters/) for all `16` exported `adapters.sounddevice` symbols.

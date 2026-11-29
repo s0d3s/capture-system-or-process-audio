@@ -6,7 +6,7 @@
 
 | Crate | Version | License |
 | --- | --- | --- |
-| `capture-system-or-process-audio-core` | `1.4.0` | `MIT OR Apache-2.0` |
+| `capture-system-or-process-audio-core` | `1.4.1` | `MIT OR Apache-2.0` |
 
 ## Development Dependencies
 

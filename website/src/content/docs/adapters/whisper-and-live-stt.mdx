@@ -1,0 +1,132 @@
+---
+title: Whisper, Silero VAD, PvRecorder & PyAV
+description: 16 kHz 1D float32 sliding-window streams for faster-whisper, 512-frame VadStream for Silero VAD, zero-NumPy PvRecorder, and PyAV WebRTC frame helpers.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+`capture_system_or_process_audio.adapters.stt` eliminates the repetitive resampling, mono downmixing, array-shape reshaping, and sliding-window ring-buffer boilerplate required by **`faster-whisper`**, **`openai-whisper`**, **`Silero VAD`**, **Picovoice (`Porcupine` / `Cheetah` / `PvRecorder`)**, and **`PyAV` / `aiortc` WebRTC**.
+
+---
+
+## Audio Array Shape & Scaling Cheat Sheet
+
+Different Python AI/media libraries expect subtly incompatible array shapes and dtypes from the same audio stream:
+
+| Consumer Library | Expected Shape | Expected Dtype & Scale | `cspa.adapters.stt` Helper |
+| --- | --- | --- | --- |
+| **`faster-whisper` / `openai-whisper`** | **1D** `(samples,)` | `float32` in `[-1.0, 1.0]` @ `16000 Hz` | `WhisperStream` / `iter_whisper_chunks` / `aiter_whisper_chunks` |
+| **`Silero VAD`** | **1D** `(512,)` (`32 ms`) | `float32` in `[-1.0, 1.0]` @ `16000 Hz` | `VadStream(frame_length=512, dtype="float32")` |
+| **`webrtcvad` / `int16` VADs** | **1D** `(480,)` (`30 ms`) | `int16` in `[-32768, 32767]` @ `16000 Hz` | `VadStream(frame_length=480, dtype="int16")` |
+| **Picovoice (`Porcupine` / `Cheetah`)** | `list[int]` (`len == 512`) | Python `int` (`int16` range) @ `16000 Hz` | `PvRecorder(frame_length=512)` *(zero NumPy required)* |
+| **`PyAV` / `aiortc` WebRTC** | Packed `(1, N * C)` or Planar `(C, N)` | `int16`, `int32`, or `float32` | `reshape_for_pyav(...)` / `to_pyav_frame(...)` |
+
+---
+
+## Recipe 1 — Sliding-Window `16 kHz` `1D float32` Streams for `faster-whisper` (Sync & `asyncio`)
+
+`WhisperStream` performs sample-rate conversion (`48 kHz` $\rightarrow$ `16 kHz`), stereo-to-mono downmix, and drift-synced multi-source mixing in Rust, then yields contiguous **1D `(window_frames,)` `float32`** windows advancing by `step_seconds` (`0.5 s` overlap context when `window_seconds=5.0, step_seconds=4.5`):
+
+```python title="whisper_sliding_windows.py"
+import asyncio
+import capture_system_or_process_audio as cspa
+from capture_system_or_process_audio.adapters.stt import WhisperStream, aiter_whisper_chunks
+
+# 1. Synchronous sliding windows (e.g. 1.0 s window stepping every 0.5 s):
+with WhisperStream(
+    target=[cspa.microphone(), cspa.default_output()],
+    window_seconds=0.2,
+    step_seconds=0.1,
+    sample_rate=16000,
+) as ws:
+    window_1d = ws.read_window()
+    assert window_1d.ndim == 1 and window_1d.shape == (3200,)
+    # Pass `window_1d` straight into `whisper_model.transcribe(window_1d, language="en")`!
+
+
+# 2. Native asyncio sliding-window generator (never blocks the event loop):
+async def stream_to_whisper() -> None:
+    async for chunk_1d in aiter_whisper_chunks(
+        target=cspa.default_output(),
+        window_seconds=0.2,
+        step_seconds=0.1,
+    ):
+        print("Async 16 kHz 1D float32 window:", chunk_1d.shape, chunk_1d.dtype)
+        break
+
+
+if __name__ == "__main__":
+    asyncio.run(stream_to_whisper())
+```
+
+---
+
+## Recipe 2 — Fixed `512`-Sample Chunks for `Silero VAD` (`VadStream`)
+
+`Silero VAD` requires exact `512`-sample (`32 ms` at `16 kHz`) 1D `float32` tensors, and speech-gating pipelines frequently wait inside `asyncio` loops:
+
+```python title="vad_fixed_frames.py"
+import capture_system_or_process_audio as cspa
+from capture_system_or_process_audio.adapters.stt import VadStream
+
+with VadStream(
+    target=cspa.default_output(),
+    frame_length=512,
+    sample_rate=16000,
+    dtype="float32",
+) as vad_stream:
+    frame = vad_stream.read_frame()
+    assert frame.shape == (512,)
+    peak = float(abs(frame).max())
+    print(f"512-sample VAD frame ready (peak={peak:.4f})")
+```
+
+---
+
+## Recipe 3 — Zero-NumPy `PvRecorder` Drop-In (`read() -> list[int]`)
+
+Picovoice wake-word (`Porcupine`) and streaming STT (`Cheetah`) engines consume `PvRecorder.read() -> list[int]` (`16 kHz` signed 16-bit integers) with **zero `numpy` dependency**:
+
+```python title="pvrecorder_dropin.py"
+import capture_system_or_process_audio as cspa
+from capture_system_or_process_audio.adapters.stt import PvRecorder
+
+print("PvRecorder devices:", PvRecorder.get_available_devices(include_loopback=True)[:3])
+
+recorder = PvRecorder(frame_length=512, target=cspa.default_output())
+recorder.start()
+try:
+    pcm_ints = recorder.read()  # list[int] of length 512 in [-32768, 32767]
+    assert len(pcm_ints) == 512 and isinstance(pcm_ints[0], int)
+finally:
+    recorder.stop()
+    recorder.delete()
+```
+
+---
+
+## Recipe 4 — `PyAV` & `aiortc` WebRTC Frame Formatting (`reshape_for_pyav` / `to_pyav_frame`)
+
+`av.AudioFrame.from_ndarray` requires packed interleaved arrays to have shape **`(1, frames * channels)`** (not `(frames, channels)`) and planar arrays (`fltp`, `s16p`) to have shape **`(channels, frames)`**:
+
+```python title="pyav_frames.py"
+import numpy as np
+from capture_system_or_process_audio.adapters.stt import reshape_for_pyav
+
+stereo_pcm = np.zeros((960, 2), dtype=np.int16)
+
+packed_arr, fmt_packed, layout = reshape_for_pyav(stereo_pcm, planar=False)
+assert packed_arr.shape == (1, 1920) and fmt_packed == "s16" and layout == "stereo"
+
+planar_arr, fmt_planar, _ = reshape_for_pyav(stereo_pcm, planar=True)
+assert planar_arr.shape == (2, 960) and fmt_planar == "s16p"
+
+# When `av` (`pip install av`) is installed, `to_pyav_frame(stereo_pcm, sample_rate=48000, pts=0)`
+# constructs and stamps a ready-to-encode `av.AudioFrame` directly.
+```
+
+<Aside type="tip" title="Zero Mandatory Extra Dependencies">
+`PvRecorder` requires neither `numpy` nor `av`. `WhisperStream`, `VadStream`, and `reshape_for_pyav` load `numpy` on demand, and `to_pyav_frame` imports `av` lazily only when called.
+</Aside>
+
+See the [Python Drop-In Adapters API Reference](/capture-system-or-process-audio/reference/python/adapters/) for all `7` exported `adapters.stt` symbols.

@@ -86,7 +86,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "capture-system-or-process-audio"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "capture-system-or-process-audio-core",
  "capture-system-or-process-audio-linux",
@@ -96,14 +96,14 @@ dependencies = [
 
 [[package]]
 name = "capture-system-or-process-audio-core"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "crossbeam-utils",
 ]
 
 [[package]]
 name = "capture-system-or-process-audio-linux"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "capture-system-or-process-audio-core",
  "libloading",
@@ -111,14 +111,14 @@ dependencies = [
 
 [[package]]
 name = "capture-system-or-process-audio-macos"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "capture-system-or-process-audio-core",
 ]
 
 [[package]]
 name = "capture-system-or-process-audio-windows"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "capture-system-or-process-audio-core",
  "windows",
@@ -255,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "cspa-tui-demo"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "capture-system-or-process-audio",
  "cpal",

@@ -1,0 +1,105 @@
+---
+title: SpeechRecognition AudioSource Adapter
+description: Zero-PyAudio SpeechRecognition AudioSource adapter (Microphone, LoopbackSource, make_audio_source) for Recognizer.listen and listen_in_background.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+`capture_system_or_process_audio.adapters.speech_recognition` implements the complete **`speech_recognition.AudioSource`** protocol (`SAMPLE_RATE`, `SAMPLE_WIDTH == 2`, `CHUNK`, `stream.read(frames) -> bytes`, and re-entrancy guards) — letting `Recognizer.listen`, `Recognizer.record`, and `Recognizer.listen_in_background` transcribe microphones, system speakers, or single applications **without installing `PyAudio` or PortAudio**.
+
+```python title="sr_zero_pyaudio.py"
+from capture_system_or_process_audio.adapters.speech_recognition import (
+    LoopbackSource,
+    Microphone,
+)
+
+print("Discovered inputs & loopbacks:", Microphone.list_microphone_names(include_loopback=True)[:4])
+with LoopbackSource(sample_rate=16000, chunk_size=1024) as source:
+    raw_pcm = source.stream.read(source.CHUNK)  # 1024 frames * 2 bytes (16-bit mono PCM)
+    assert len(raw_pcm) == 2048
+```
+
+---
+
+## Why Use `adapters.speech_recognition`?
+
+- **Zero `PyAudio` / C Compiler Headaches:** Upstream `speech_recognition.Microphone` hard-depends on `pyaudio` (`portaudio.h`), which frequently fails to build on Windows, Apple Silicon macOS, minimal Docker containers, and new Python releases (`3.14` / `3.15` / `-Xgil=0`). `cspa.adapters.speech_recognition` uses prebuilt `capture-system-or-process-audio` wheels directly.
+- **Speaker Loopback & Per-App Transcription:** Capture what the *other* participants say in `Zoom`, `Teams`, or a browser tab via `LoopbackSource(target=cspa.find_app("Zoom"))`.
+- **No Silent-Speaker Hang in `Recognizer.listen()`:** `silence_on_idle=True` is enabled by default so `adjust_for_ambient_noise()` and phrase-end silence detection complete reliably even when desktop audio stops completely.
+
+---
+
+## Recipe 1 — Transcribe System Speakers with `speech_recognition.Recognizer`
+
+{/* cspa-snippet: ignore */}
+```python title="sr_loopback_listen.py"
+import speech_recognition as sr
+from capture_system_or_process_audio.adapters.speech_recognition import LoopbackSource
+
+recognizer = sr.Recognizer()
+
+with LoopbackSource(sample_rate=16000, chunk_size=1024) as source:
+    # Works identically to sr.Microphone(), but captures system speaker audio!
+    audio_data = recognizer.record(source, duration=4)
+
+# Pass `audio_data` to recognize_whisper, recognize_faster_whisper, recognize_google, etc.:
+print("Captured AudioData bytes:", len(audio_data.get_raw_data()))
+```
+
+---
+
+## Recipe 2 — Bidirectional Meeting Copilot (`[Microphone + Zoom]` in One `AudioSource`)
+
+Combine your microphone and a single call application into one `16 kHz` `16-bit` mono `AudioSource` with `make_audio_source`:
+
+```python title="sr_meeting_mix.py"
+import capture_system_or_process_audio as cspa
+from capture_system_or_process_audio.adapters.speech_recognition import make_audio_source
+
+apps = [a for a in cspa.applications() if a.name and "zoom" in a.name.lower()]
+remote_party = apps[0] if apps else cspa.default_output()
+
+with make_audio_source(
+    target=[cspa.microphone(), remote_party],
+    sample_rate=16000,
+    chunk_size=1024,
+) as source:
+    assert source.SAMPLE_RATE == 16000
+    assert source.SAMPLE_WIDTH == 2
+    first_chunk = source.stream.read(source.CHUNK)
+    print(f"Mixed {len(first_chunk)} bytes ready for SpeechRecognition")
+```
+
+---
+
+## Recipe 3 — Continuous Background Transcription (`listen_in_background`)
+
+Because `CspaAudioSource`, `Microphone`, and `LoopbackSource` implement `AudioSource`'s context-manager lifecycle cleanly (preventing double-entry while allowing clean re-entry after `__exit__`), `Recognizer.listen_in_background` works out of the box:
+
+{/* cspa-snippet: ignore */}
+```python title="sr_background_listener.py"
+import time
+import speech_recognition as sr
+import capture_system_or_process_audio as cspa
+from capture_system_or_process_audio.adapters.speech_recognition import Microphone
+
+recognizer = sr.Recognizer()
+source = Microphone(target=cspa.default_output(), sample_rate=16000, chunk_size=1024)
+
+
+def on_phrase(rec: sr.Recognizer, audio: sr.AudioData) -> None:
+    print("Detected phrase bytes:", len(audio.get_raw_data()))
+
+
+stop_listening = recognizer.listen_in_background(source, on_phrase, phrase_time_limit=5)
+try:
+    time.sleep(2.0)
+finally:
+    stop_listening(wait_for_stop=True)
+```
+
+<Aside type="note" title="Drop-In Class Alias">
+`AudioSource` is exported alongside `CspaAudioSource`, `Microphone`, `LoopbackSource`, and `make_audio_source` so custom subclasses checking `isinstance(src, AudioSource)` work seamlessly.
+</Aside>
+
+See the [Python Drop-In Adapters API Reference](/capture-system-or-process-audio/reference/python/adapters/) for all `5` exported `adapters.speech_recognition` symbols.

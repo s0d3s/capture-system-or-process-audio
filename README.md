@@ -26,14 +26,14 @@
 | ![Rust](https://img.shields.io/badge/Rust-1.88%2B-CE422B?style=for-the-badge&logo=rust&logoColor=white) | [![crates.io](https://img.shields.io/crates/v/capture-system-or-process-audio?label=crates.io&color=CE422B)](https://crates.io/crates/capture-system-or-process-audio) [![docs.rs](https://img.shields.io/docsrs/capture-system-or-process-audio?label=docs.rs)](https://docs.rs/capture-system-or-process-audio) | **[⚡ Quick Start ↓](#-rust-quick-start)** |
 | ![C++17](https://img.shields.io/badge/C%2B%2B-C%2B%2B17_RAII-00599C?style=for-the-badge&logo=cplusplus&logoColor=white) | [![CMake](https://img.shields.io/badge/CMake-Cspa%3A%3Acspa__ffi-064F8C?logo=cmake&logoColor=white)](https://github.com/s0d3s/capture-system-or-process-audio/releases/latest) | **[⚡ Quick Start ↓](#%EF%B8%8F-c17-quick-start-header-only-raii)** |
 | ![C11](https://img.shields.io/badge/C-C11_ABI-555555?style=for-the-badge&logo=c&logoColor=A8B9CC) | [![Prebuilt SDK](https://img.shields.io/github/v/release/s0d3s/capture-system-or-process-audio?include_prereleases&label=cspa--ffi%20SDK&color=555555)](https://github.com/s0d3s/capture-system-or-process-audio/releases/latest) | **[⚡ Quick Start ↓](#-c11-quick-start-stable-ffi-boundary)** |
-| ![Node.js](https://img.shields.io/badge/Node.js_%2F_TS-N--API-339933?style=for-the-badge&logo=nodedotjs&logoColor=white) | ![Planned](https://img.shields.io/badge/npm-planned-6e7681?logo=npm&logoColor=white) | **[🚧 Planned ↓](#drop-in-ecosystem-adapters--nodejs-sdk-planned)** |
+| ![Node.js](https://img.shields.io/badge/Node.js_%2F_TS-N--API-339933?style=for-the-badge&logo=nodedotjs&logoColor=white) | ![Planned](https://img.shields.io/badge/npm-planned-6e7681?logo=npm&logoColor=white) | **[🚧 Planned ↓](#zero-rewrite-drop-in-python-adapters--nodejs-sdk-roadmap)** |
 
   <p>
     <sub>
       <a href="https://s0d3s.github.io/capture-system-or-process-audio/"><b>Full Documentation &amp; API Reference</b></a> •
       <a href="#what-can-you-capture">Overview</a> •
       <a href="#interactive-studio-demo">Live TUI Demo</a> •
-    <a href="#drop-in-ecosystem-adapters--nodejs-sdk-planned">Drop-In Adapters Roadmap</a> •
+      <a href="#zero-rewrite-drop-in-python-adapters--nodejs-sdk-roadmap">Drop-In Adapters</a> •
       <a href="#why-this-exists--beyond-pyaudiowpatch">Why Not PyAudioWPatch?</a> •
       <a href="#platform--backend-matrix">OS Support</a> •
       <a href="#recording-permissions">Permissions</a> •
@@ -53,6 +53,7 @@
 - 🎯 **Single Application or Process Tree (`find_app`, `process`):** Isolate audio from *just* `Zoom`, `Microsoft Teams`, `Google Meet` (browser), `Spotify`, `Firefox`, or a game (including helper child processes where supported) without recording Discord notifications or unrelated apps.
 - 🎙️ **Microphones & Audio Inputs (`microphone`, `input_device`):** Capture default or specific microphones with automatic sink-monitor exclusion and live device-switch tracking.
 - 🎛️ **Drift-Compensated Multi-Source Mixing + Format Conversion:** Pass `[microphone(), find_app("Zoom")]` to receive **one synchronized PCM stream** converted on the fly (`16 kHz` mono `f32`/`i16` for `faster-whisper` & STT, `24 kHz` `i16` for Realtime Voice AI, or `48 kHz` stereo `f32` for `WebRTC` & studio recording) with **zero steady-state heap allocations** on `read_into`.
+- 🔌 **1-Line Drop-In Python `Adapters` (`cspa.adapters.*`):** Already using **`PyAudioWPatch` / `PyAudio`**, **`sounddevice`**, **`SoundCard`**, **`SpeechRecognition`**, **`faster-whisper`**, or **`PvRecorder`**? Swap a single `import` line to upgrade existing consumer loops to cross-OS loopback, single-app isolation, `[Mic + App]` mixing, and silent-speaker deadlock protection (`silence_on_idle=True`) — **zero PortAudio C builds required** ([see Adapters ↓](#zero-rewrite-drop-in-python-adapters--nodejs-sdk-roadmap)).
 
 <div align="center">
 
@@ -128,8 +129,12 @@ with cspa.capture(selected, silence_on_idle=True) as stream:
 ```python
 import capture_system_or_process_audio as cspa
 
-# 16 kHz mono f32 for faster-whisper / Whisper (or rate=24000, sample_format="i16" for OpenAI Realtime / LiveKit):
-converter = cspa.OutputConverter(rate=16000, channels=1, sample_format="f32")
+# 16 kHz mono F32 for faster-whisper / Whisper (or rate=24000, sample_format=cspa.SampleType.I16 for Realtime / LiveKit):
+converter = cspa.OutputConverter(
+    rate=16000,
+    channels=1,
+    sample_format=cspa.SampleType.F32,  # or "f32"
+)
 
 with cspa.capture(
     [cspa.microphone(), cspa.find_app("Zoom")],  # Or "Teams", "Chrome", etc.
@@ -154,7 +159,7 @@ async def main() -> None:
         print("Async frames:", outcome.frames)
 
     # Zero-allocation steady-state read_into (safe on free-threaded Python 3.14t/3.15t):
-    conv = cspa.OutputConverter(rate=48000, channels=2, sample_format="i16")
+    conv = cspa.OutputConverter(rate=48000, channels=2, sample_format=cspa.SampleType.I16)  # or "i16"
     with cspa.capture(cspa.default_output(), output_converter=conv, silence_on_idle=True) as sync_stream:
         buf = bytearray(480 * 2 * 2)
         res = sync_stream.read_into(buf, frames=480, timeout_ms=200)
@@ -394,21 +399,50 @@ int main(void) {
 
 ---
 
-## Drop-In Ecosystem `Adapters` & Node.js SDK *(Planned)*
+<a id="drop-in-ecosystem-adapters--nodejs-sdk-planned"></a>
 
-The library already connects cleanly to `NumPy` (`block.to_numpy(copy=False)`), `PyAudio` / `wave` (`memoryview(block)` + `OutputConverter`), `faster-whisper` (`16 kHz` mono `f32`), `asyncio`, Rust, and C/C++ pipelines.
+## Zero-Rewrite Drop-In Python `Adapters` & Node.js SDK Roadmap
 
-Planned **zero-rewrite drop-in compatibility `adapters`** and **Node.js / TypeScript / Electron** bindings aim to let existing audio apps use system, per-application, or mixed mic+app capture without rewriting their consumer loops:
+Already have Python code written against **`PyAudioWPatch` / `pyaudio`**, **`python-sounddevice`**, **`SoundCard`**, **`SpeechRecognition`**, **`faster-whisper`**, or **`PvRecorder`**? Swap a single `import` line to upgrade existing scripts to cross-OS speaker loopback, single-app isolation (`target=cspa.find_app("Zoom")`), `[Microphone + App]` mixing, and silent-speaker deadlock protection (`silence_on_idle=True` by default) — **zero PortAudio C libraries required**:
 
-| Planned Feature | Target Ecosystem | What It Enables |
-| --- | --- | --- |
-| **`PyAudio` & `PyAudioWPatch` Drop-In Adapter** | `pyaudio`, `pyaudiowpatch` | Familiar `Stream.read(num_frames, exception_on_overflow=...)` & `stream_callback` (`paInt16`, `paFloat32`, `paInt24`, `paInt32`) backed by cross-platform system, app, or mixed capture with `silence_on_idle=True` deadlock protection. |
-| **`python-sounddevice` Drop-In Adapter** | `sounddevice` (`InputStream`, `RawInputStream`, `rec`) | Exact 2D `(frames, channels)` NumPy pull & `CallbackFlags` push streams over any application, speaker, or mic+app mix. |
-| **`SoundCard` & `SpeechRecognition` Adapters** | `soundcard` (`_Recorder`), `speech_recognition` (`AudioSource`) | Drop any running app (`Zoom`, `Teams`, browser) directly into `Recognizer.listen(...)` or `_Recorder.record(numframes=...)` without `PyAudio` C-extension build issues. |
-| **Whisper / Live STT Stream Helpers** | `faster-whisper`, `openai-whisper`, VADs | Ready-to-iterate 1D `(samples,)` `16 kHz` `float32` / `int16` sliding-window streams. |
-| **Node.js / TypeScript / Electron SDK (`napi-rs`)** | Electron `UtilityProcess`, Node `20+`, Bun, `@livekit/rtc-node`, `@discordjs/voice` | Prebuilt `Node-API` binaries (Electron V8 Memory Cage safe, zero `node-gyp`), `for await (const chunk of stream)`, `.toNodeReadable()`, zero-GC `readInto(TypedArray)`, and built-in `16k`/`24k`/`48k` presets. |
+```python
+import capture_system_or_process_audio as cspa
+import capture_system_or_process_audio.adapters.pyaudio as pyaudio
+import capture_system_or_process_audio.adapters.sounddevice as sd
 
-👉 **Want early access to a specific adapter or the Node.js SDK?** Star / Watch this repository or open an issue with your target stack!
+# 1. Zero-rewrite PyAudioWPatch loopback across Windows, Linux & macOS:
+with pyaudio.PyAudio() as p:
+    loopback = p.get_default_wasapi_loopback()
+    with p.open(
+        format=pyaudio.paInt16,
+        channels=int(loopback["maxInputChannels"]) or 2,
+        rate=int(loopback["defaultSampleRate"]),
+        input=True,
+        input_device_index=loopback["index"],
+        frames_per_buffer=1024,
+    ) as pa_stream:
+        raw_pcm = pa_stream.read(1024, exception_on_overflow=False)  # Never stalls on silent speakers
+
+# 2. Drop-in sounddevice InputStream over [Microphone + Default Speakers] (or target=cspa.find_app("Zoom")):
+with sd.InputStream(
+    samplerate=16000,
+    channels=1,
+    dtype="float32",
+    target=[cspa.microphone(), cspa.default_output()],
+) as sd_stream:
+    indata, overflowed = sd_stream.read(1600)  # Exact (1600, 1) float32 ndarray
+```
+
+| Ecosystem / Adapter | Status | Surface & Guide |
+| --- | :---: | --- |
+| **`adapters.pyaudio`** (`pyaudio` & `PyAudioWPatch`) | ✅ **Shipped** | `PyAudio`, `Stream.read`, `stream_callback`, `get_default_wasapi_loopback()`, `paInt16`/`paFloat32`/`paInt24`/`paInt32` — [**Guide**](https://s0d3s.github.io/capture-system-or-process-audio/adapters/pyaudio-and-pyaudiowpatch/) |
+| **`adapters.sounddevice`** (`python-sounddevice`) | ✅ **Shipped** | 2D `(frames, channels)` `InputStream`, zero-NumPy `RawInputStream` (`int24`), `rec()`, `wait()`, `CallbackFlags` — [**Guide**](https://s0d3s.github.io/capture-system-or-process-audio/adapters/sounddevice/) |
+| **`adapters.soundcard`** (`SoundCard`) | ✅ **Shipped** | Cross-OS `include_loopback=True` (including macOS!), `app_microphone()`, `Recorder.record()` & `flush()` — [**Guide**](https://s0d3s.github.io/capture-system-or-process-audio/adapters/soundcard/) |
+| **`adapters.speech_recognition`** (`SpeechRecognition`) | ✅ **Shipped** | Zero-`PyAudio` `AudioSource` (`Microphone`, `LoopbackSource`, `make_audio_source`) for `Recognizer.listen` — [**Guide**](https://s0d3s.github.io/capture-system-or-process-audio/adapters/speech-recognition/) |
+| **`adapters.stt`** (`faster-whisper`, Silero VAD, `PvRecorder`, `PyAV`) | ✅ **Shipped** | Sync & `asyncio` `16 kHz` `1D float32` `WhisperStream`, `512`-frame `VadStream`, `PvRecorder`, `to_pyav_frame()` — [**Guide**](https://s0d3s.github.io/capture-system-or-process-audio/adapters/whisper-and-live-stt/) |
+| **Node.js / TypeScript / Electron SDK (`napi-rs`)** | 🚧 **Planned** | Prebuilt `Node-API` binaries (Electron V8 Memory Cage safe, zero `node-gyp`), `for await (const chunk of stream)`, `.toNodeReadable()`, and `0`-GC `readInto(TypedArray)` — [**Roadmap**](https://s0d3s.github.io/capture-system-or-process-audio/adapters/overview/#part-3--planned-nodejs--typescript--electron-sdk-napi-rs-planned) |
+
+📖 **Adapter Docs:** [Ecosystem & Adapters Hub](https://s0d3s.github.io/capture-system-or-process-audio/adapters/overview/) • [Python Drop-In Adapters API Reference (69 Symbols)](https://s0d3s.github.io/capture-system-or-process-audio/reference/python/adapters/)
 
 ---
 
@@ -515,7 +549,8 @@ Full user manuals, architecture deep-dives, and 100%-symbol API references are h
 | Section | Direct Links |
 | :--- | :--- |
 | **Getting Started** | [Overview](https://s0d3s.github.io/capture-system-or-process-audio/getting-started/overview/) • [Installation](https://s0d3s.github.io/capture-system-or-process-audio/getting-started/installation/) • [Choosing an API (`CaptureManager` vs `AudioStream`)](https://s0d3s.github.io/capture-system-or-process-audio/getting-started/choosing-an-api/) |
-| **SDK Handbooks** | [Python (`3.11`–`3.15t`)](https://s0d3s.github.io/capture-system-or-process-audio/sdks/python/) • [Rust (`#![forbid(unsafe_code)]`)](https://s0d3s.github.io/capture-system-or-process-audio/sdks/rust/) • [C++17 RAII (`cspa.hpp`)](https://s0d3s.github.io/capture-system-or-process-audio/sdks/cpp/) • [C11 ABI (`cspa_experimental.h`)](https://s0d3s.github.io/capture-system-or-process-audio/sdks/c/) • [Ecosystem & Planned Adapters](https://s0d3s.github.io/capture-system-or-process-audio/adapters/overview/) |
+| **SDK Handbooks** | [Python (`3.11`–`3.15t`)](https://s0d3s.github.io/capture-system-or-process-audio/sdks/python/) • [Rust (`#![forbid(unsafe_code)]`)](https://s0d3s.github.io/capture-system-or-process-audio/sdks/rust/) • [C++17 RAII (`cspa.hpp`)](https://s0d3s.github.io/capture-system-or-process-audio/sdks/cpp/) • [C11 ABI (`cspa_experimental.h`)](https://s0d3s.github.io/capture-system-or-process-audio/sdks/c/) |
+| **Drop-In Python Adapters** | [Overview](https://s0d3s.github.io/capture-system-or-process-audio/adapters/overview/) • [PyAudio & PyAudioWPatch](https://s0d3s.github.io/capture-system-or-process-audio/adapters/pyaudio-and-pyaudiowpatch/) • [sounddevice](https://s0d3s.github.io/capture-system-or-process-audio/adapters/sounddevice/) • [SoundCard](https://s0d3s.github.io/capture-system-or-process-audio/adapters/soundcard/) • [SpeechRecognition](https://s0d3s.github.io/capture-system-or-process-audio/adapters/speech-recognition/) • [Whisper / VAD / PvRecorder](https://s0d3s.github.io/capture-system-or-process-audio/adapters/whisper-and-live-stt/) |
 | **Core Concepts** | [Targets & Scopes](https://s0d3s.github.io/capture-system-or-process-audio/concepts/targets-and-scopes/) • [Live Discovery](https://s0d3s.github.io/capture-system-or-process-audio/concepts/discovery/) • [Planning & Live Mixing (`CspaMixer`)](https://s0d3s.github.io/capture-system-or-process-audio/concepts/planning-and-mixing/) • [Format Conversion (`OutputConverter`)](https://s0d3s.github.io/capture-system-or-process-audio/concepts/format-conversion/) • [Real-Time & Lifecycle](https://s0d3s.github.io/capture-system-or-process-audio/concepts/realtime-and-lifecycle/) |
 | **Platforms & Privacy** | [Platform & Backend Matrix](https://s0d3s.github.io/capture-system-or-process-audio/concepts/platforms/) • [OS Recording Permissions (`TCC` / `ConsentStore`)](https://s0d3s.github.io/capture-system-or-process-audio/concepts/permissions/) • [Troubleshooting & FAQ](https://s0d3s.github.io/capture-system-or-process-audio/concepts/troubleshooting-faq/) |
 | **API References & Demo** | [Multi-SDK API Reference Hub](https://s0d3s.github.io/capture-system-or-process-audio/reference/) • [Hosted Rustdoc (`/api/rust/`)](https://s0d3s.github.io/capture-system-or-process-audio/api/rust/capture_system_or_process_audio/) • [Interactive `cspa-tui-demo` Manual](https://s0d3s.github.io/capture-system-or-process-audio/studio-demo/) |

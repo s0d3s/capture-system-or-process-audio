@@ -4,8 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "capture-system-or-process-audio"
-version = "1.4.0"
-description = "Cross-platform system loopback, per-process/app, and microphone PCM audio capture & live mixer (Windows WASAPI, Linux PipeWire/PulseAudio, macOS Core Audio/ScreenCaptureKit)"
+version = "1.4.1"
+description = "Cross-platform system loopback, single-app/process & mic PCM audio capture + live mixer (with drop-in PyAudioWPatch, sounddevice, SoundCard, SpeechRecognition & Whisper adapters)"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
 license-files = ["THIRD_PARTY_NOTICES.md"]
@@ -22,6 +22,12 @@ keywords = [
     "pyaudio",
     "pyaudiowpatch",
     "sounddevice",
+    "soundcard",
+    "speechrecognition",
+    "whisper",
+    "faster-whisper",
+    "pvrecorder",
+    "voice-ai",
     "wasapi",
     "pipewire",
     "pulseaudio",

@@ -1098,7 +1098,7 @@ mod tests {
         let (spawner, exit_guard) = WorkerLifecycle::prepare(stop_p);
         let panicking = thread::spawn(move || {
             let _exit = exit_guard;
-            panic!("deliberate worker panic test");
+            std::panic::resume_unwind(Box::new("deliberate worker panic test"));
         });
         let lc = spawner.bind(panicking);
         assert!(lc.wait(Duration::from_millis(500)));

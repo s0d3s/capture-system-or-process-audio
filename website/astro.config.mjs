@@ -101,9 +101,15 @@ export default defineConfig({
             },
             {
               label: 'Python SDK',
-              paths: ['sdks/python*', 'adapters/**'],
+              paths: ['sdks/python*'],
               description:
-                'Python 3.11-3.15t (-Xgil=0) SDK handbook, 8 runnable recipes, PyAudioWPatch migration, NumPy/Whisper/wave/asyncio integrations, and planned adapters.',
+                'Python 3.11-3.15t (-Xgil=0) SDK handbook, 9 runnable recipes, python -m diagnostic CLI, and PyAudioWPatch migration.',
+            },
+            {
+              label: 'Drop-In Adapters',
+              paths: ['adapters/**', 'reference/python/adapters*'],
+              description:
+                'Zero-rewrite Python drop-in adapters for PyAudio/PyAudioWPatch, python-sounddevice, SoundCard, SpeechRecognition, faster-whisper/Silero VAD/PvRecorder/PyAV, plus complete 69-symbol adapter API reference.',
             },
             {
               label: 'Rust SDK',
@@ -127,7 +133,7 @@ export default defineConfig({
               label: 'API Reference',
               paths: ['reference/**'],
               description:
-                'Complete 349-symbol API reference across Python (.pyi), Safe-Rust, C++17 (cspa.hpp), and C11 (cspa_experimental.h).',
+                'Complete 418-symbol API reference across Python (.pyi & drop-in adapters), Safe-Rust, C++17 (cspa.hpp), and C11 (cspa_experimental.h).',
             },
           ],
           optionalLinks: [
@@ -202,7 +208,14 @@ export default defineConfig({
         },
         {
           label: 'Ecosystem & Adapters',
-          items: [{ label: 'Integrations & Drop-In Adapters', slug: 'adapters/overview' }],
+          items: [
+            { label: 'Integrations & Adapters Hub', slug: 'adapters/overview' },
+            { label: 'PyAudio & PyAudioWPatch', slug: 'adapters/pyaudio-and-pyaudiowpatch' },
+            { label: 'python-sounddevice', slug: 'adapters/sounddevice' },
+            { label: 'SoundCard', slug: 'adapters/soundcard' },
+            { label: 'SpeechRecognition', slug: 'adapters/speech-recognition' },
+            { label: 'Whisper, VAD, PvRecorder & PyAV', slug: 'adapters/whisper-and-live-stt' },
+          ],
         },
         {
           label: 'Studio Demo (cspa-tui-demo)',
@@ -217,7 +230,7 @@ export default defineConfig({
           items: [
             { label: 'Multi-SDK Reference Hub', slug: 'reference' },
             {
-              label: 'Python API (.pyi)',
+              label: 'Python API (.pyi & Adapters)',
               collapsed: true,
               items: [
                 { label: 'Functions & Factories', slug: 'reference/python/functions' },
@@ -225,6 +238,7 @@ export default defineConfig({
                 { label: 'Streams, Blocks & Plans', slug: 'reference/python/streams-and-planning' },
                 { label: 'Mixer, Converter & Budgets', slug: 'reference/python/mixing-and-conversion' },
                 { label: 'Permissions & 33 Enums', slug: 'reference/python/permissions-and-enums' },
+                { label: 'Drop-In Adapters', slug: 'reference/python/adapters' },
               ],
             },
             {

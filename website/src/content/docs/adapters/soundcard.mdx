@@ -1,0 +1,101 @@
+---
+title: SoundCard Loopback & App Adapter
+description: Drop-in SoundCard adapter fixing macOS include_loopback gaps, Windows COM threading pitfalls, and adding app_microphone and process_microphone isolation.
+---
+
+import { Aside } from '@astrojs/starlight/components';
+
+`capture_system_or_process_audio.adapters.soundcard` is a drop-in capture replacement for **`SoundCard`** (`default_microphone`, `default_speaker`, `all_microphones`, `all_speakers`, `get_microphone`, `get_speaker`, `Microphone`, `Speaker`, `Recorder`, and `SoundcardRuntimeWarning`) — resolving upstream `SoundCard`'s biggest production pain points while adding per-application capture.
+
+```python title="soundcard_import_swap.py"
+# Replace `import soundcard as sc` with:
+import capture_system_or_process_audio.adapters.soundcard as sc
+
+loopback_mics = sc.all_microphones(include_loopback=True)
+print("Available loopback + mic inputs:", [m.name for m in loopback_mics])
+```
+
+---
+
+## Why Migrate from Upstream `SoundCard`?
+
+| Pain Point in Upstream `SoundCard` | `cspa.adapters.soundcard` Behavior |
+| --- | --- |
+| **`include_loopback=True` missing on macOS** | Supported natively on **macOS** (`Core Audio Process Taps` / `ScreenCaptureKit`), **Windows** (`WASAPI`), and **Linux** (`PipeWire` / `PulseAudio`). |
+| **Windows COM apartment / worker-thread crashes & `numpy.fromstring` breakage** | Powered by `capture-system-or-process-audio`'s dedicated Rust COM worker and modern buffer protocol (`NumPy 2.x` & Python `3.11`–`3.15t` `-Xgil=0` safe). |
+| **Blocks forever when loopback speakers are silent** | `silence_on_idle=True` default keeps `rec.record(numframes)` advancing cleanly on silence. |
+| **Desktop-wide loopback only** | Adds `sc.app_microphone("Spotify")`, `sc.process_microphone(pid)`, and `sc.from_target(...)` for single-app isolation and `[Mic + App]` mixing. |
+
+---
+
+## Recipe 1 — Cross-OS Speaker Loopback (`include_loopback=True`)
+
+Existing `SoundCard` loopback code using `sc.default_speaker().name` and `sc.get_microphone(..., include_loopback=True)` works across Windows, Linux, and macOS without changes:
+
+```python title="soundcard_loopback.py"
+import capture_system_or_process_audio.adapters.soundcard as sc
+
+speaker = sc.default_speaker()
+loopback = sc.get_microphone(speaker.id, include_loopback=True)
+
+with loopback.recorder(samplerate=48000, channels=2) as rec:
+    # Always returns a 2D (frames, channels) float32 ndarray in [-1.0, 1.0]:
+    pcm = rec.record(numframes=4800)
+    assert pcm.shape == (4800, 2)
+    print(f"Recorded {pcm.shape} float32 frames from {loopback.name}")
+```
+
+---
+
+## Recipe 2 — Single-App Isolation: Fixed `record(N)` vs Low-Latency `record(None)` + `flush()`
+
+Match `SoundCard`'s dual recording modes on an isolated application (`sc.app_microphone`) or PID (`sc.process_microphone`):
+- `rec.record(numframes=4800)` blocks until **exact** `4800` frames are assembled.
+- `rec.record(numframes=None)` returns the next available chunk immediately without reblocking.
+- `rec.flush()` drains all currently buffered frames without blocking (`shape == (0, channels)` when empty).
+
+```python title="soundcard_app_recorder.py"
+import capture_system_or_process_audio as cspa
+import capture_system_or_process_audio.adapters.soundcard as sc
+
+apps = [a for a in cspa.applications() if a.name]
+mic = (
+    sc.from_target(apps[0], name=apps[0].name)
+    if apps
+    else sc.get_microphone(sc.default_speaker().id, include_loopback=True)
+)
+
+with mic.recorder(samplerate=16000, channels=1, blocksize=320) as rec:
+    exact_chunk = rec.record(numframes=1600)  # Exact (1600, 1) float32
+    next_avail = rec.record(numframes=None)   # Next available quantum (M, 1)
+    backlog = rec.flush()                     # Non-blocking drain (K, 1)
+    print("Shapes:", exact_chunk.shape, next_avail.shape, backlog.shape)
+```
+
+---
+
+## Recipe 3 — Custom Channel Maps (`channels=[1, 0]` / `[-1]`) & Multi-Target Mixing
+
+`channels` accepts either an integer channel count (`1`, `2`) or a `SoundCard` channel-index sequence (`0`-based channel indices to reorder/duplicate columns, plus `-1` for an averaged mono mix column):
+
+```python title="soundcard_channel_map.py"
+import capture_system_or_process_audio as cspa
+import capture_system_or_process_audio.adapters.soundcard as sc
+
+# Wrap any CaptureTarget or [CaptureTarget, ...] mix as a SoundCard Microphone:
+mixed_mic = sc.from_target(
+    [cspa.microphone(), cspa.default_output()],
+    name="Mic + System Mix",
+)
+
+# Request 3 output columns: [Right, Left, Mono-Average] from a stereo working stream:
+with mixed_mic.recorder(samplerate=48000, channels=[1, 0, -1]) as rec:
+    mapped = rec.record(numframes=960)
+    assert mapped.shape == (960, 3)
+```
+
+<Aside type="tip" title="Overflow Warnings (SoundcardRuntimeWarning)">
+When consumer code falls behind real time and the bounded ring buffer drops old frames, `Recorder.record(...)` emits `sc.SoundcardRuntimeWarning("data discontinuity in recording")` — filterable with standard `warnings.filterwarnings(...)`.
+</Aside>
+
+See the [Python Drop-In Adapters API Reference](/capture-system-or-process-audio/reference/python/adapters/) for all `13` exported `adapters.soundcard` symbols.
