@@ -16,8 +16,10 @@ Value types and side-effect-free inspection reports in `namespace cspa`.
 class MixerConfig {
 public:
     MixerConfig() noexcept;
+    uint64_t idle_grace_ns() const noexcept;
     MixerConfig &set_clamp_f32(bool v) noexcept;
     MixerConfig &set_silence_on_idle(bool v) noexcept;
+    MixerConfig &set_idle_grace_ns(uint64_t ns) noexcept;
     MixerConfig &set_on_input_failure(OnInputFailure mode) noexcept;
     const cspa_mixer_config_record &raw() const noexcept;
 };

@@ -9,14 +9,14 @@ import CapabilityBadge from '../../../components/CapabilityBadge.astro';
 `capture-system-or-process-audio` is designed around a strict 4-layer boundary: **Backends capture. Core orders and buffers. Manager plans, monitors, mixes and reopens sessions. Adapters adapt.**
 
 This guide is organized into two clearly separated parts:
-1. **Works Today (`v1.3.1`):** Zero-overhead direct integration recipes for **`NumPy` / `SciPy`**, **`faster-whisper` / STT**, **stdlib `wave`**, and **`asyncio` / Realtime WebSockets** using the shipped `1.3.1` API.
-2. **Planned — Next Release:** Architectural overview, cross-library representation rules, and roadmap for zero-rewrite **Drop-In Python `Adapters`** (`PyAudio` / `PyAudioWPatch`, `python-sounddevice`, `SoundCard`, `SpeechRecognition`) and the **`Node.js / TypeScript / Electron` (`napi-rs`) SDK**.
+1. **Works Today (`v1.4.0`):** Zero-overhead direct integration recipes for **`NumPy` / `SciPy`**, **`faster-whisper` / STT**, **stdlib `wave`**, and **`asyncio` / Realtime WebSockets** using the `1.4.0` API.
+2. **Planned:** Architectural overview, cross-library representation rules, and roadmap for zero-rewrite **Drop-In Python `Adapters`** (`PyAudio` / `PyAudioWPatch`, `python-sounddevice`, `SoundCard`, `SpeechRecognition`) and the **`Node.js / TypeScript / Electron` (`napi-rs`) SDK**.
 
 ---
 
-## Part 1 — Works Today: Direct Ecosystem Recipes :badge[Shipped v1.3.1]{variant=success}
+## Part 1 — Works Today: Direct Ecosystem Recipes :badge[v1.4.0]{variant=success}
 
-Every recipe below runs directly on the current `capture-system-or-process-audio` `1.3.1` wheel with zero wrapper packages needed.
+Every recipe below runs directly on the `capture-system-or-process-audio` `1.4.0` wheel with zero wrapper packages needed.
 
 ### 1. `NumPy` & `SciPy` Zero-Copy 2D `(frames, channels)` Views
 
@@ -125,8 +125,8 @@ if __name__ == "__main__":
 
 ## Part 2 — Zero-Rewrite Drop-In `Adapters` & `Node.js` SDK :badge[Planned]{variant=caution}
 
-<Aside type="caution" title="Roadmap Notice — Not in Shipped v1.3.1">
-The Drop-In Python `Adapters` and `Node.js / TypeScript` (`napi-rs`) package described below are **planned for the next release** (post-`1.3.1`). They are not present in `capture-system-or-process-audio` `1.3.1`; use the Part 1 direct recipes above today.
+<Aside type="caution" title="Roadmap Notice — Not in v1.4.0">
+The Drop-In Python `Adapters` and `Node.js / TypeScript` (`napi-rs`) package described below are **planned**. They are not present in `capture-system-or-process-audio` `1.4.0`; use the Part 1 direct recipes above today.
 </Aside>
 
 ### Why Layer-4 Drop-In Adapters Matter

@@ -7,12 +7,12 @@ use crate::core::{
     ordering::{self, ControlHandle, Failure, Overflow, Producer, Stop},
     reads::{Cancellation, ReadError, ReadResult, ReadStream},
     schema::{
-        BackendId, ByteOrder, CaptureTarget, Format, Header, Layout, Loss, ProcessIdentity,
-        ProcessScope, Provenance, SampleType, Stamp, TargetKind,
+        BackendId, ByteOrder, CaptureTarget, Format, Header, Layout, Loss, OnRootExit,
+        ProcessIdentity, ProcessScope, Provenance, SampleType, Stamp, TargetKind,
     },
     storage::Pool,
     stream_runtime::{
-        EndReason, ReadySignal, StartupCleanup, StreamReadContext, endpoint_clock_domain,
+        EndReason, ReadySignal, StreamReadContext, WorkerLifecycle, endpoint_clock_domain,
         poll_read_stream, poll_read_stream_into, signal_stream_stop,
     },
     traits::{AudioStreamBackend, CapabilityError, TimingRequirement, TopologyControllerBackend},
@@ -35,12 +35,15 @@ const SESSION_METADATA_BYTES: usize = 16_384;
 
 static MIX_SINK_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+pub(crate) type TopologyExitCallback = Arc<dyn Fn() + Send + Sync>;
+
 /// Manager-owned virtual sink and process membership controller; streams do not own it.
 pub struct PlatformTopologyController {
     sink_name: String,
     targets: Vec<CaptureTarget>,
     shared_targets: Arc<Mutex<Vec<Option<CaptureTarget>>>>,
     topology: Arc<Mutex<NativeTreeMixTopology>>,
+    exit_callback: Arc<Mutex<Option<TopologyExitCallback>>>,
     dirty: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
@@ -49,6 +52,18 @@ pub struct PlatformTopologyController {
 }
 
 impl PlatformTopologyController {
+    fn wake_worker(&self) {
+        if let Some(ref handle) = *self.worker.lock().unwrap_or_else(|e| e.into_inner()) {
+            handle.thread().unpark();
+        }
+    }
+
+    pub(crate) fn set_exit_callback(&self, cb: TopologyExitCallback) {
+        *self.exit_callback.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+        self.dirty.store(true, SeqCst);
+        self.wake_worker();
+    }
+
     pub fn sink_name(&self) -> &str {
         &self.sink_name
     }
@@ -122,6 +137,7 @@ impl PlatformTopologyController {
             unlinked
         };
         self.dirty.store(true, SeqCst);
+        self.wake_worker();
         self.targets = new_targets;
         Ok(unlinked)
     }
@@ -162,12 +178,14 @@ impl TopologyControllerBackend for PlatformTopologyController {
             SeqCst,
         );
         self.dirty.store(true, SeqCst);
+        self.wake_worker();
         removed
     }
 
     fn shutdown(&self) {
         self.stop.store(true, SeqCst);
         if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            handle.thread().unpark();
             let _ = handle.join();
         }
     }
@@ -189,13 +207,31 @@ pub struct PipeWireStream {
     stop: Arc<AtomicBool>,
     ready: Arc<ReadySignal>,
     ended: Arc<AtomicU32>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    lifecycle: WorkerLifecycle,
     _reservation: StorageReservation,
 }
 
 impl PipeWireStream {
+    #[inline]
+    pub(crate) fn ready_signal(&self) -> &Arc<ReadySignal> {
+        &self.ready
+    }
+
     pub(crate) fn arm(&self) {
         self.armed.store(true, SeqCst);
+    }
+
+    pub(crate) fn target_exit_drain_callback(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let ended = self.ended.clone();
+        let lifecycle = self.lifecycle.clone();
+        let control = self.control.clone();
+        let stop = self.stop.clone();
+        let ready = self.ready.clone();
+        Arc::new(move || {
+            let _ = ended.compare_exchange(0, 2, SeqCst, SeqCst);
+            lifecycle.request_stop();
+            signal_stream_stop(&control, &stop, &ready, Stop::Drain);
+        })
     }
 
     pub(crate) fn poll_read_with_cancel(
@@ -237,18 +273,20 @@ impl PipeWireStream {
     }
 
     #[cfg(test)]
-    pub(crate) fn from_synthetic_packets(
+    pub(crate) fn from_synthetic_packets_ext(
         format: Arc<Format>,
         clock_domain: u64,
         packets: Vec<(Vec<u8>, usize, u64)>,
+        close_on_exhaust: bool,
         budget: &StorageBudget,
     ) -> Result<Self, CapabilityError> {
         let stride = format.bytes_per_frame();
+        let slot_count = (packets.len() + 8).clamp(POOL_SLOTS, 256);
         let limits = StorageLimits::new(
-            POOL_SLOTS,
+            slot_count,
             MAX_FRAMES_PER_SLOT,
             stride,
-            POOL_SLOTS * MAX_FRAMES_PER_SLOT * stride,
+            slot_count * MAX_FRAMES_PER_SLOT * stride,
         )
         .map_err(|_| CapabilityError::CapacityExceeded)?;
         let reservation = budget
@@ -258,52 +296,98 @@ impl PipeWireStream {
         let pool = Pool::new_reserved(limits, MAX_FRAMES_PER_SLOT, format.clone(), reservation)
             .map_err(|_| CapabilityError::CapacityExceeded)?;
         let (mut producer, reader) =
-            ordering::channel(pool, QUEUE_SLOTS).map_err(|_| CapabilityError::CapacityExceeded)?;
+            ordering::channel(pool, slot_count).map_err(|_| CapabilityError::CapacityExceeded)?;
         let control = reader.control_handle();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
+        let (spawner, exit_guard) = WorkerLifecycle::prepare(stop.clone());
         let ready = Arc::new(ReadySignal::new());
         let ready_bg = ready.clone();
         let ended = Arc::new(AtomicU32::new(0));
         let ended_bg = ended.clone();
-        let worker = thread::spawn(move || {
-            let mut sequence = 0u64;
-            let mut segment = 1u64;
-            let mut cursor = 0u64;
-            for (bytes, frames, ts_ns) in packets {
-                if stop_bg.load(SeqCst) || producer.control_handle().stopping() {
-                    break;
-                }
-                while !stop_bg.load(SeqCst) && !producer.control_handle().stopping() {
-                    let snap = producer.control_handle().snapshot();
-                    if snap.queued < QUEUE_SLOTS as u64 {
+
+        let mut sequence = 0u64;
+        let mut segment = 1u64;
+        let mut cursor = 0u64;
+        let mut pkt_iter = packets.into_iter();
+        let mut preloaded_any = false;
+        while producer.control_handle().snapshot().queued < slot_count as u64 {
+            let Some((bytes, frames, ts_ns)) = pkt_iter.next() else {
+                break;
+            };
+            publish_linux_packet(
+                &mut producer,
+                &bytes,
+                false,
+                false,
+                frames,
+                Some(ts_ns),
+                clock_domain,
+                &mut sequence,
+                &mut segment,
+                &mut cursor,
+                Overflow::DropOldest,
+                None,
+            );
+            preloaded_any = true;
+        }
+        if preloaded_any {
+            ready.notify();
+        }
+
+        let has_remaining = pkt_iter.len() > 0;
+        if !has_remaining && close_on_exhaust {
+            ended.store(1, SeqCst);
+            producer.close();
+            ready.notify();
+        }
+        let lifecycle = if !has_remaining && close_on_exhaust {
+            drop(exit_guard);
+            spawner.bind_completed()
+        } else {
+            let worker = thread::spawn(move || {
+                let _exit_guard = exit_guard;
+                for (bytes, frames, ts_ns) in pkt_iter {
+                    if stop_bg.load(SeqCst) || producer.control_handle().stopping() {
                         break;
                     }
-                    thread::sleep(Duration::from_millis(1));
+                    while !stop_bg.load(SeqCst) && !producer.control_handle().stopping() {
+                        let snap = producer.control_handle().snapshot();
+                        if snap.queued < slot_count as u64 {
+                            break;
+                        }
+                        thread::yield_now();
+                    }
+                    if stop_bg.load(SeqCst) || producer.control_handle().stopping() {
+                        break;
+                    }
+                    publish_linux_packet(
+                        &mut producer,
+                        &bytes,
+                        false,
+                        false,
+                        frames,
+                        Some(ts_ns),
+                        clock_domain,
+                        &mut sequence,
+                        &mut segment,
+                        &mut cursor,
+                        Overflow::DropOldest,
+                        None,
+                    );
+                    ready_bg.notify();
                 }
-                if stop_bg.load(SeqCst) || producer.control_handle().stopping() {
-                    break;
+                if !close_on_exhaust {
+                    while !stop_bg.load(SeqCst) && !producer.control_handle().stopping() {
+                        thread::park();
+                    }
                 }
-                publish_linux_packet(
-                    &mut producer,
-                    &bytes,
-                    false,
-                    false,
-                    frames,
-                    Some(ts_ns),
-                    clock_domain,
-                    &mut sequence,
-                    &mut segment,
-                    &mut cursor,
-                    Overflow::DropOldest,
-                    None,
-                );
+                let _ = ended_bg.compare_exchange(0, 1, SeqCst, SeqCst);
+                producer.close();
                 ready_bg.notify();
-            }
-            let _ = ended_bg.compare_exchange(0, 1, SeqCst, SeqCst);
-            producer.close();
-            ready_bg.notify();
-        });
+            });
+            spawner.bind(worker)
+        };
         Ok(Self {
             format,
             trace: None,
@@ -314,9 +398,19 @@ impl PipeWireStream {
             stop,
             ready,
             ended,
-            worker: Mutex::new(Some(worker)),
+            lifecycle,
             _reservation: retained_reservation,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_synthetic_packets(
+        format: Arc<Format>,
+        clock_domain: u64,
+        packets: Vec<(Vec<u8>, usize, u64)>,
+        budget: &StorageBudget,
+    ) -> Result<Self, CapabilityError> {
+        Self::from_synthetic_packets_ext(format, clock_domain, packets, true, budget)
     }
 }
 
@@ -374,26 +468,18 @@ impl AudioStreamBackend for PipeWireStream {
 
     fn stop(&self, mode: Stop) {
         let _ = self.ended.compare_exchange(0, 1, SeqCst, SeqCst);
+        self.lifecycle.request_stop();
         signal_stream_stop(&self.control, &self.stop, &self.ready, mode);
     }
 
     fn resources_done(&self) -> bool {
-        let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_some_and(JoinHandle::is_finished)
-            && let Some(handle) = guard.take()
-        {
-            let _ = handle.join();
-        }
-        guard.is_none()
+        self.lifecycle.is_complete() && self.control.resources_done()
     }
 
     fn wait_cleanup(&self, timeout: Duration) -> bool {
         self.stop.store(true, SeqCst);
         self.ready.notify();
-        let started = Instant::now();
-        while !self.resources_done() && started.elapsed() < timeout {
-            thread::sleep(Duration::from_millis(1));
-        }
+        let _ = self.lifecycle.wait(timeout);
         self.resources_done()
     }
 }
@@ -683,6 +769,7 @@ mod imp {
 
         let armed = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
+        let (spawner, exit_guard) = WorkerLifecycle::prepare(stop.clone());
         let ready = Arc::new(ReadySignal::default());
         let ended = Arc::new(AtomicU32::new(0));
         let armed_worker = armed.clone();
@@ -693,6 +780,7 @@ mod imp {
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), CapabilityError>>(1);
 
         let worker = thread::spawn(move || {
+            let _exit_guard = exit_guard;
             struct RtContext {
                 stream: *mut c_void,
                 dequeue_fn: unsafe extern "C" fn(*mut c_void) -> *mut PwBuffer,
@@ -702,6 +790,7 @@ mod imp {
                 policy: Overflow,
                 armed: Arc<AtomicBool>,
                 ready: Arc<ReadySignal>,
+                worker_thread: thread::Thread,
                 clock_domain: u64,
                 sequence: u64,
                 segment: u64,
@@ -721,8 +810,10 @@ mod imp {
                     let ctx = &*(data as *const RtContext);
                     if state == PW_STREAM_STATE_STREAMING {
                         ctx.streaming.store(true, SeqCst);
+                        ctx.worker_thread.unpark();
                     } else if state == PW_STREAM_STATE_ERROR {
                         ctx.failed.store(true, SeqCst);
+                        ctx.worker_thread.unpark();
                     }
                 }
             }
@@ -732,7 +823,9 @@ mod imp {
                 // no heap allocations occur inside this RT callback.
                 unsafe {
                     let ctx = &mut *(data as *mut RtContext);
-                    ctx.streaming.store(true, SeqCst);
+                    if !ctx.streaming.swap(true, SeqCst) {
+                        ctx.worker_thread.unpark();
+                    }
                     let buf = (ctx.dequeue_fn)(ctx.stream);
                     if buf.is_null() {
                         return;
@@ -886,6 +979,7 @@ mod imp {
                     policy: overflow,
                     armed: armed_worker,
                     ready: ready_worker.clone(),
+                    worker_thread: thread::current(),
                     clock_domain,
                     sequence: 0,
                     segment: 1,
@@ -936,11 +1030,16 @@ mod imp {
                 }
 
                 let start_wait = Instant::now();
+                let startup_budget = Duration::from_secs(3);
                 while !rt_ctx.streaming.load(SeqCst)
                     && !rt_ctx.failed.load(SeqCst)
-                    && start_wait.elapsed() < Duration::from_secs(3)
+                    && !stop_worker.load(SeqCst)
+                    && start_wait.elapsed() < startup_budget
                 {
-                    thread::sleep(Duration::from_millis(5));
+                    let rem = startup_budget.saturating_sub(start_wait.elapsed());
+                    if !rem.is_zero() {
+                        thread::park_timeout(rem);
+                    }
                 }
                 if rt_ctx.failed.load(SeqCst) {
                     (lib.pw_thread_loop_stop)(tloop);
@@ -958,7 +1057,7 @@ mod imp {
                     && !rt_ctx.producer.control_handle().stopping()
                     && !rt_ctx.failed.load(SeqCst)
                 {
-                    thread::sleep(Duration::from_millis(5));
+                    thread::park();
                 }
 
                 (lib.pw_thread_loop_lock)(tloop);
@@ -982,6 +1081,7 @@ mod imp {
             }
         });
 
+        let lifecycle = spawner.bind(worker);
         match init_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(())) => {
                 let control = reader.control_handle();
@@ -995,19 +1095,16 @@ mod imp {
                     stop,
                     ready,
                     ended,
-                    worker: Mutex::new(Some(worker)),
+                    lifecycle,
                     _reservation: retained_reservation,
                 })
             }
             Ok(Err(err)) => {
-                stop.store(true, SeqCst);
-                let _ = worker.join();
+                let _ = lifecycle.wait(Duration::from_secs(5));
                 Err(err)
             }
             Err(_) => {
-                stop.store(true, SeqCst);
-                let cleanup = StartupCleanup::new(stop, worker);
-                let _ = cleanup.wait(Duration::from_millis(500));
+                let _ = lifecycle.wait(Duration::from_millis(500));
                 Err(CapabilityError::ServerUnavailable)
             }
         }
@@ -1046,6 +1143,7 @@ mod imp {
             NativeTreeMixTopology::new(max_links.clamp(1, 256))
                 .map_err(|_| CapabilityError::CapacityExceeded)?,
         ));
+        let exit_callback: Arc<Mutex<Option<TopologyExitCallback>>> = Arc::new(Mutex::new(None));
         let dirty = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
         let created_links_count = Arc::new(AtomicU64::new(0));
@@ -1057,6 +1155,7 @@ mod imp {
             Arc::new(Mutex::new(targets.iter().cloned().map(Some).collect()));
         let targets_worker = shared_targets.clone();
         let topology_worker = topology.clone();
+        let exit_cb_worker = exit_callback.clone();
         let dirty_worker = dirty.clone();
         let stop_worker = stop.clone();
         let created_worker = created_links_count.clone();
@@ -1081,6 +1180,7 @@ mod imp {
                 output_ports: BTreeMap<u32, (u32, usize)>,
                 bound_objs: BTreeMap<u32, BoundObj>,
                 dirty: Arc<AtomicBool>,
+                wake_thread: thread::Thread,
             }
 
             static NODE_EVENTS: PwNodeEvents = PwNodeEvents {
@@ -1118,6 +1218,7 @@ mod imp {
                         entry.1 = app_pid;
                     }
                     st.dirty.store(true, SeqCst);
+                    st.wake_thread.unpark();
                 }
             }
 
@@ -1143,6 +1244,7 @@ mod imp {
                         st.client_sec_pids.insert(inf.id, sec_pid);
                     }
                     st.dirty.store(true, SeqCst);
+                    st.wake_thread.unpark();
                 }
             }
 
@@ -1193,12 +1295,14 @@ mod imp {
                                 st.bound_objs.insert(id, BoundObj { proxy, _hook: hook });
                             }
                             st.dirty.store(true, SeqCst);
+                            st.wake_thread.unpark();
                         }
                         "PipeWire:Interface:Node" => {
                             let name = SpaDict::lookup(props, "node.name").unwrap_or_default();
                             if name == st.sink_name {
                                 st.sink_node_id = Some(id);
                                 st.dirty.store(true, SeqCst);
+                                st.wake_thread.unpark();
                                 return;
                             }
                             let media_class =
@@ -1227,6 +1331,7 @@ mod imp {
                                     st.bound_objs.insert(id, BoundObj { proxy, _hook: hook });
                                 }
                                 st.dirty.store(true, SeqCst);
+                                st.wake_thread.unpark();
                             }
                         }
                         "PipeWire:Interface:Port" => {
@@ -1256,9 +1361,11 @@ mod imp {
                                     st.sink_in_fr = Some(id);
                                 }
                                 st.dirty.store(true, SeqCst);
+                                st.wake_thread.unpark();
                             } else if direction == "out" {
                                 st.output_ports.insert(id, (node_id, ch));
                                 st.dirty.store(true, SeqCst);
+                                st.wake_thread.unpark();
                             }
                         }
                         _ => {}
@@ -1279,6 +1386,7 @@ mod imp {
                         (st.lib.pw_proxy_destroy)(bound.proxy);
                     }
                     st.dirty.store(true, SeqCst);
+                    st.wake_thread.unpark();
                 }
             }
 
@@ -1318,6 +1426,7 @@ mod imp {
                     sink_node_id: None,
                     sink_in_fl: None,
                     sink_in_fr: None,
+                    wake_thread: thread::current(),
                     client_app_pids: BTreeMap::new(),
                     client_sec_pids: BTreeMap::new(),
                     output_nodes: BTreeMap::new(),
@@ -1387,12 +1496,30 @@ mod imp {
                     let mut changed = false;
 
                     {
-                        let active_set: std::collections::BTreeSet<Arc<str>> = topology_worker
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .active_sources()
-                            .into_iter()
-                            .collect();
+                        let mut topo = topology_worker.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = topo.prune_missing_sources(|src_key| {
+                            let Some((lhs, _rhs)) = src_key.split_once("->") else {
+                                return false;
+                            };
+                            let Some((node_s, port_s)) = lhs.split_once(':') else {
+                                return false;
+                            };
+                            let (Ok(node_id), Ok(port_id)) =
+                                (node_s.parse::<u32>(), port_s.parse::<u32>())
+                            else {
+                                return false;
+                            };
+                            cb_state.output_nodes.contains_key(&node_id)
+                                && cb_state
+                                    .output_ports
+                                    .get(&port_id)
+                                    .is_some_and(|&(n, _)| n == node_id)
+                        });
+                        active_worker.store(topo.active_link_count() as u64, SeqCst);
+                        let active_set: std::collections::BTreeSet<Arc<str>> =
+                            topo.active_sources().into_iter().collect();
+                        drop(topo);
+
                         let mut to_remove = Vec::new();
                         for key in link_proxies.keys() {
                             if !active_set.contains(key) {
@@ -1499,26 +1626,81 @@ mod imp {
                         let _ = lib.core_sync(core, 0, 2);
                     }
                     (lib.pw_thread_loop_unlock)(tloop);
+
+                    if active_worker.load(SeqCst) == 0 {
+                        let current_targets = targets_worker
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        let mut has_target = false;
+                        let mut all_stop_roots_exited = true;
+                        for target_opt in &current_targets {
+                            let Some(target) = target_opt else {
+                                continue;
+                            };
+                            has_target = true;
+                            if target.on_root_exit() != OnRootExit::Stop {
+                                all_stop_roots_exited = false;
+                                break;
+                            }
+                            let Some(root_pid) = target.pid() else {
+                                all_stop_roots_exited = false;
+                                break;
+                            };
+                            let expected_gen = target.process_start_time().unwrap_or(0);
+                            let root_alive = proc_map.get(&root_pid).is_some_and(|st| {
+                                expected_gen == 0 || st.starttime_ticks == expected_gen
+                            });
+                            if root_alive {
+                                all_stop_roots_exited = false;
+                                break;
+                            }
+                        }
+                        if has_target && all_stop_roots_exited {
+                            let cb = exit_cb_worker
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take();
+                            if let Some(cb) = cb {
+                                cb();
+                            }
+                        }
+                    }
                 };
 
-                // Wait up to 500ms for virtual sink FL/FR input ports and initial node links.
+                // Event-driven wait up to 500ms for virtual sink FL/FR input ports and initial node links.
                 let wait_start = Instant::now();
+                let init_budget = Duration::from_millis(500);
                 loop {
                     let _ = dirty_worker.swap(false, SeqCst);
                     reconcile_once();
                     let linked = active_worker.load(SeqCst);
-                    if linked > 0 || wait_start.elapsed() >= Duration::from_millis(500) {
+                    let elapsed = wait_start.elapsed();
+                    if linked > 0 || stop_worker.load(SeqCst) || elapsed >= init_budget {
                         break;
                     }
-                    thread::sleep(Duration::from_millis(10));
+                    if !dirty_worker.load(SeqCst) {
+                        thread::park_timeout(init_budget.saturating_sub(elapsed));
+                    }
                 }
                 let _ = ready_tx.send(Ok(()));
 
                 while !stop_worker.load(SeqCst) {
                     if dirty_worker.swap(false, SeqCst) {
                         reconcile_once();
+                    } else if active_worker.load(SeqCst) == 0
+                        && exit_cb_worker
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_some()
+                    {
+                        thread::park_timeout(Duration::from_millis(50));
+                        if !stop_worker.load(SeqCst) {
+                            reconcile_once();
+                        }
+                    } else {
+                        thread::park();
                     }
-                    thread::sleep(Duration::from_millis(10));
                 }
 
                 (lib.pw_thread_loop_lock)(tloop);
@@ -1548,6 +1730,7 @@ mod imp {
                 targets,
                 shared_targets,
                 topology,
+                exit_callback,
                 dirty,
                 stop,
                 worker: Mutex::new(Some(worker)),
@@ -1625,7 +1808,8 @@ pub fn open_pipewire_point(
         MAX_FRAMES_PER_SLOT,
         SESSION_METADATA_BYTES,
         &MIX_SINK_COUNTER,
-        StartupCleanup::new,
+        WorkerLifecycle::prepare,
+        thread::yield_now,
         publish_linux_packet
             as fn(
                 &mut Producer,
@@ -1650,6 +1834,7 @@ pub fn open_pipewire_point(
     let _ = (
         std::mem::size_of::<BTreeMap<u32, u32>>(),
         Path::new(""),
+        OnRootExit::Stop,
         ProcessIdentity {
             pid: 1,
             generation: 1,

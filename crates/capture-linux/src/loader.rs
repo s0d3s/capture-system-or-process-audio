@@ -565,6 +565,7 @@ pub const PA_SAMPLE_S16LE: c_int = 3;
 pub const PA_SAMPLE_FLOAT32LE: c_int = 5;
 pub const PA_SAMPLE_S32LE: c_int = 7;
 pub const PA_SAMPLE_S24LE: c_int = 9;
+pub const PA_STREAM_DONT_MOVE: c_int = 0x0200;
 pub const PA_STREAM_ADJUST_LATENCY: c_int = 0x2000;
 pub const PA_SUBSCRIPTION_MASK_SINK: c_int = 0x0001;
 pub const PA_SUBSCRIPTION_MASK_SOURCE: c_int = 0x0002;
@@ -1291,15 +1292,17 @@ mod imp {
         }
         unsafe extern "C" fn on_core_error(
             data: *mut c_void,
-            _id: u32,
+            id: u32,
             _seq: c_int,
             _res: c_int,
             _msg: *const c_char,
         ) {
-            // SAFETY: `data` points to `ProbeState`.
-            unsafe {
-                let state = &mut *(data as *mut ProbeState);
-                state.failed = true;
+            // SAFETY: `data` points to `ProbeState`. Only `PW_ID_CORE` (`0`) is fatal.
+            if id == 0 {
+                unsafe {
+                    let state = &mut *(data as *mut ProbeState);
+                    state.failed = true;
+                }
             }
         }
 

@@ -37,7 +37,7 @@ GENERATED_BANNER = (
 # ---------------------------------------------------------------------------
 
 PYTHON_DESCRIPTIONS: dict[str, str] = {
-    "__version__": "Package semantic version string (`str`, e.g. `'1.3.1'`).",
+    "__version__": "Package semantic version string (`str`, e.g. `'1.4.0'`).",
     "capture": "Open a managed capture session (`ManagedStream`) for one or more `CaptureTarget`s (`PassThrough`, `SharedNativeGraphMix`, or `CspaMixer`).",
     "request": "Build a side-effect-free `CaptureRequest` for plan inspection (`.inspect()`) or opening (`.open()`).",
     "default_output": "Target the OS default speaker/render endpoint (`DefaultDeviceMode.FOLLOW` or `PIN`).",
@@ -78,7 +78,7 @@ PYTHON_DESCRIPTIONS: dict[str, str] = {
     "InputStatusHandle": "Read-only per-input diagnostic handle exposing `BYPASS`/`SYNC` normalizer state, participation, and drift-slip counters.",
     "MixedBlockMetadata": "Per-block software mixer telemetry (`contributing_mask`, `synthesized_silence`, clock-domain `skew_estimate_ns`, `drift_slips`).",
     "Cancellation": "Thread-safe cooperative cancellation token waking blocked `read`, `read_into`, or `read_async` calls immediately.",
-    "MixerConfig": "Configuration for `CspaMixer` (`20 ms` alignment grid, `silence_on_idle`, `clamp_f32`, `64`-frame crossfade drift thresholds, `on_input_failure`).",
+    "MixerConfig": "Configuration for `CspaMixer` and `OutputStage` (`20 ms` alignment grid, `silence_on_idle`, `idle_grace_ns` `30 ms` media-horizon grace, `clamp_f32`, `64`-frame crossfade drift thresholds, `on_input_failure`).",
     "OutputConverter": "Post-mix format converter (`16 kHz` / `24 kHz` / `44.1 kHz` / `48 kHz`, channel mapping, `F32`/`I16`/`I24`/`I32`, SplitMix64 `TPDF` dither).",
     "ProcessTreeRange": "Inclusive per-target `[start_level, fallback_limit]` bounds over `ProcessTreeStrategy`.",
     "AggregateManagerBudgets": "Session resource ceilings (`max_targets=16`, `max_active_streams=16`, `max_total_pcm_memory=16 MiB`, `cleanup_timeout_ms=2000`).",
@@ -1047,7 +1047,7 @@ def build_c11_ref_pages(workspace_root: pathlib.Path) -> dict[str, str]:
             if k == "CSPA_EXPERIMENTAL_H"
             else "Major wire ABI version passed to `cspa_abi_check`."
             if k == "CSPA_EXPERIMENTAL_ABI_MAJOR"
-            else "Wire record schema revision (`1u`) stamped on every versioned struct."
+            else f"Wire record schema revision (`{v}`) stamped on every versioned struct."
             if k == "CSPA_EXPERIMENTAL_SCHEMA_REVISION"
             else "Fixed inline UTF-8 NUL-terminated buffer capacity in bytes."
         )

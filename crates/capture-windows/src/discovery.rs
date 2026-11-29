@@ -537,6 +537,7 @@ impl PlatformDiscovery {
                 .unwrap_or_else(Instant::now);
             let mut win_query = DiscoveryQuery::all_for_os(PlatformOs::Windows);
             win_query.backends = backends;
+            service.set_watcher_thread(Some(thread::current()));
 
             while !stop_clone.load(SeqCst) {
                 if service.active_subscriber_count() == 0 {
@@ -551,10 +552,16 @@ impl PlatformDiscovery {
                     }
                     last_scan = Instant::now();
                 }
-                if !dirty.load(SeqCst) && !stop_clone.load(SeqCst) {
-                    thread::park_timeout(Duration::from_millis(50));
+                if !dirty.load(SeqCst)
+                    && !stop_clone.load(SeqCst)
+                    && service.active_subscriber_count() > 0
+                {
+                    thread::park_timeout(
+                        Duration::from_millis(500).saturating_sub(last_scan.elapsed()),
+                    );
                 }
             }
+            service.set_watcher_thread(None);
 
             if registered && let Some(ref enum_ref) = cached_enum {
                 // SAFETY: unregisters the callback on the owning thread outside any callback invocation.
@@ -757,7 +764,11 @@ fn spawn_default_flow_observer(
                 }
             }
             if !dirty.load(SeqCst) && !stop_bg.load(SeqCst) {
-                thread::park_timeout(Duration::from_millis(500));
+                if registered {
+                    thread::park();
+                } else {
+                    thread::park_timeout(Duration::from_millis(500));
+                }
             }
         }
 

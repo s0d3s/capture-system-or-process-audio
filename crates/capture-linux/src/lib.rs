@@ -10,7 +10,7 @@ pub(crate) mod procfs;
 pub(crate) mod pulse_stream;
 
 pub use capture_system_or_process_audio_core as core;
-pub use core::stream_runtime::{EndReason, StartupCleanup};
+pub use core::stream_runtime::{EndReason, WorkerLifecycle};
 pub use core::traits::{
     AudioStreamBackend, CapabilityError, CaptureManagerBackend, DefaultEndpointObserver,
     DiscoveryBackend, OpenableStreamBackend, PermissionsBackend, TimingRequirement,

@@ -41,7 +41,7 @@ pub use core::schema::{
     PermissionPolicy, PermissionReport, PermissionState, PlanError, PlatformOs, ProcessIdentity,
     ProcessScope, ProcessTreeRange, ProcessTreeStrategy, Provenance, SampleType, Stamp, TargetKind,
 };
-pub use core::stream_runtime::{EndReason, StartupCleanup};
+pub use core::stream_runtime::{EndReason, WorkerLifecycle};
 pub use core::traits::{
     AudioStreamBackend, CapabilityError, CaptureManagerBackend, DefaultEndpointObserver,
     DiscoveryBackend, OpenableStreamBackend, PermissionsBackend, TimingRequirement,

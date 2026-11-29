@@ -7,7 +7,7 @@
 #endif
 
 CHECK(CSPA_EXPERIMENTAL_ABI_MAJOR == 0u, "ABI major must be 0");
-CHECK(CSPA_EXPERIMENTAL_SCHEMA_REVISION == 1u, "schema revision must be 1");
+CHECK(CSPA_EXPERIMENTAL_SCHEMA_REVISION == 2u, "schema revision must be 2");
 CHECK(sizeof(void *) == 8u, "64-bit ABI layout invariant");
 
 CHECK(sizeof(cspa_process_identity_record) == 16u, "process identity layout");
@@ -30,8 +30,9 @@ CHECK(offsetof(cspa_capture_target_record, executable_path) == 576u, "capture ta
 CHECK(sizeof(cspa_discovery_query_record) == 72u, "discovery query layout");
 CHECK(offsetof(cspa_discovery_query_record, backends) == 48u, "discovery query backends offset");
 
-CHECK(sizeof(cspa_mixer_config_record) == 72u, "mixer config layout");
+CHECK(sizeof(cspa_mixer_config_record) == 80u, "mixer config layout");
 CHECK(offsetof(cspa_mixer_config_record, alignment_window_ns) == 32u, "mixer config alignment_window offset");
+CHECK(offsetof(cspa_mixer_config_record, idle_grace_ns) == 72u, "mixer config idle_grace_ns offset");
 
 CHECK(sizeof(cspa_output_converter_record) == 40u, "output converter layout");
 CHECK(offsetof(cspa_output_converter_record, seed) == 32u, "output converter seed offset");

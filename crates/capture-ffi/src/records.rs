@@ -744,6 +744,7 @@ pub struct CspaMixerConfigRecord {
     pub drift_threshold_ns: u64,
     pub drift_hysteresis_ns: u64,
     pub drift_hold_ns: u64,
+    pub idle_grace_ns: u64,
 }
 
 impl Default for CspaMixerConfigRecord {
@@ -771,6 +772,7 @@ impl From<MixerConfig> for CspaMixerConfigRecord {
             drift_threshold_ns: cfg.drift_threshold_ns,
             drift_hysteresis_ns: cfg.drift_hysteresis_ns,
             drift_hold_ns: cfg.drift_hold_ns,
+            idle_grace_ns: cfg.idle_grace_ns,
         }
     }
 }
@@ -806,6 +808,7 @@ impl CspaMixerConfigRecord {
             drift_hold_ns: self.drift_hold_ns,
             drift_crossfade_frames: self.drift_crossfade_frames as usize,
             silence_on_idle: self.silence_on_idle != 0,
+            idle_grace_ns: self.idle_grace_ns,
             on_input_failure,
         };
         cfg.validate().map_err(|_| CSPA_STATUS_INVALID_ARGUMENT)?;
@@ -1486,7 +1489,8 @@ mod tests {
         assert_eq!(offset_of!(CaptureTargetRecord, name), 448);
         assert_eq!(offset_of!(CaptureTargetRecord, executable_path), 576);
         assert_eq!(size_of::<CspaDiscoveryQueryRecord>(), 72);
-        assert_eq!(size_of::<CspaMixerConfigRecord>(), 72);
+        assert_eq!(size_of::<CspaMixerConfigRecord>(), 80);
+        assert_eq!(offset_of!(CspaMixerConfigRecord, idle_grace_ns), 72);
         assert_eq!(size_of::<CspaOutputConverterRecord>(), 40);
         assert_eq!(size_of::<AggregateBudgetsRecord>(), 48);
         assert_eq!(size_of::<CspaCaptureRequestRecord>(), 96);
@@ -1548,8 +1552,16 @@ mod tests {
         assert_eq!(dq.dedupe, DiscoveryDedupe::ByLogicalTarget);
         assert_eq!(dq.order, DiscoveryOrder::KindThenBackend);
 
-        let mcfg = MixerConfig::default();
+        let mcfg = MixerConfig {
+            idle_grace_ns: 45_000_000,
+            ..MixerConfig::default()
+        };
         assert_eq!(CspaMixerConfigRecord::from(mcfg).decode(), Ok(mcfg));
+        let mut bad_mcfg = CspaMixerConfigRecord::from(mcfg);
+        bad_mcfg.idle_grace_ns = 1_000_000;
+        assert_eq!(bad_mcfg.decode(), Err(CSPA_STATUS_INVALID_ARGUMENT));
+        bad_mcfg.idle_grace_ns = 600_000_000;
+        assert_eq!(bad_mcfg.decode(), Err(CSPA_STATUS_INVALID_ARGUMENT));
         let bk = Backends::default();
         assert_eq!(BackendsRecord::from(&bk).decode(), Ok(bk));
         let bud = AggregateManagerBudgets::default();

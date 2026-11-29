@@ -11,6 +11,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering::SeqCst},
 };
+use std::thread::Thread;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct DiscoveryFilter {
@@ -1126,6 +1127,7 @@ struct ServiceInner {
     backend_inventory: Mutex<BackendRawInventory>,
     diff_baseline: Mutex<DiffBaseline>,
     subscribers: Mutex<BTreeMap<u64, Arc<Mutex<SubscriberState>>>>,
+    watcher_thread: Mutex<Option<Thread>>,
 }
 
 fn push_event_to_subscriber_guard(
@@ -1367,8 +1369,17 @@ impl DiscoveryService {
                     targets: BTreeMap::new(),
                 }),
                 subscribers: Mutex::new(BTreeMap::new()),
+                watcher_thread: Mutex::new(None),
             }),
         }
+    }
+
+    pub fn set_watcher_thread(&self, thread: Option<Thread>) {
+        *self
+            .inner
+            .watcher_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = thread;
     }
 
     pub fn os(&self) -> PlatformOs {
@@ -1851,14 +1862,26 @@ impl DiscoveryService {
     }
 
     fn unsubscribe(&self, id: u64) {
-        if let Some(sub) = self
-            .inner
-            .subscribers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&id)
-        {
+        let (removed, remaining) = {
+            let mut subs = self
+                .inner
+                .subscribers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let rem = subs.remove(&id);
+            (rem, subs.len())
+        };
+        if let Some(sub) = removed {
             sub.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        }
+        if remaining == 0
+            && let Some(ref wt) = *self
+                .inner
+                .watcher_thread
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        {
+            wt.unpark();
         }
     }
 

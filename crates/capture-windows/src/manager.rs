@@ -2,8 +2,8 @@ use crate::{
     capabilities::resolve_windows_plan,
     core::{
         manager::{
-            BoundaryKind, InputStatusHandle, ManagerError, MultiInputManager, SessionBoundary,
-            StorageBudget, default_block_frames_for_rate,
+            BoundaryKind, InputStatusHandle, ManagerError, MultiInputManager, PassThroughStage,
+            SessionBoundary, StorageBudget, default_block_frames_for_rate,
         },
         ordering::{self, Failure, Overflow, Stop},
         planner::{CapturePlanReport, CaptureRequest},
@@ -14,7 +14,7 @@ use crate::{
             Format, Layout, MembershipDescriptor, MixedBlockMetadata, OnFormatChange, OnRootExit,
             ParticipationState, ProcessScope, SampleType, TargetKind,
         },
-        stream_runtime::{EndReason, StartupCleanup},
+        stream_runtime::{CallerWait, EndReason, SessionSubscription, WorkerLifecycle},
         traits::{
             AudioStreamBackend, CapabilityError, CaptureManagerBackend, DefaultEndpointObserver,
             TimingRequirement,
@@ -29,7 +29,6 @@ use crate::{
 };
 use std::{
     sync::{Arc, Mutex, TryLockError},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -38,6 +37,7 @@ const MAX_FRAMES_PER_SLOT: usize = 4096;
 enum PlatformExecutionEngine {
     PassThrough {
         stream: Option<Box<PlatformStream>>,
+        post_stage: Option<Box<PassThroughStage>>,
         waiting_relaunch: bool,
         wait_deadline: Option<Instant>,
     },
@@ -45,9 +45,9 @@ enum PlatformExecutionEngine {
         block_frames: usize,
         multi: Box<MultiInputManager>,
         streams: Vec<Option<PlatformStream>>,
+        subscriptions: Vec<Option<SessionSubscription>>,
         last_active_at: Vec<Option<Instant>>,
         wait_deadlines: Vec<Option<Instant>>,
-        started_at: Instant,
         in_bytes_scratch: Vec<u8>,
     },
 }
@@ -62,7 +62,7 @@ pub struct PlatformManager {
     budget: StorageBudget,
     engine: PlatformExecutionEngine,
     default_cancel: Cancellation,
-    pending_cleanup: Option<StartupCleanup>,
+    pending_cleanup: Option<WorkerLifecycle>,
     pending_boundary: Option<SessionBoundary>,
     last_metadata: Option<MixedBlockMetadata>,
     default_observer: Option<PlatformDefaultOutputObserver>,
@@ -71,6 +71,7 @@ pub struct PlatformManager {
     session_counter: u64,
     segment_counter: u64,
     stopped: bool,
+    aborted: bool,
     terminal_error: Option<ManagerError>,
     read_lock: Mutex<()>,
 }
@@ -111,6 +112,50 @@ fn map_manager_error(err: ManagerError) -> CapabilityError {
     }
 }
 
+fn build_passthrough_stage(
+    request: &CaptureRequest,
+    stream: &PlatformStream,
+    budget: &StorageBudget,
+) -> Result<Option<Box<PassThroughStage>>, CapabilityError> {
+    if !request.needs_post_output_stage() {
+        return Ok(None);
+    }
+    let mut stage = PassThroughStage::new(
+        request,
+        stream.native_format.pcm.clone(),
+        MAX_FRAMES_PER_SLOT,
+        budget,
+    )
+    .map_err(map_manager_error)?;
+    stage
+        .bind_stream_ready(stream.ready_signal())
+        .map_err(map_manager_error)?;
+    Ok(Some(Box::new(stage)))
+}
+
+fn sync_software_mix_subscriptions(
+    multi: &mut MultiInputManager,
+    streams: &[Option<PlatformStream>],
+    wait_deadlines: &[Option<Instant>],
+    subscriptions: &mut Vec<Option<SessionSubscription>>,
+) {
+    subscriptions.clear();
+    let now_inst = Instant::now();
+    let base_ns = multi.now_ns();
+    let notifier = multi.session_notifier().clone();
+    for (idx, s_opt) in streams.iter().enumerate() {
+        let sub = s_opt
+            .as_ref()
+            .and_then(|s| notifier.subscribe(s.ready_signal()).ok());
+        subscriptions.push(sub);
+        if let Some(Some(dl)) = wait_deadlines.get(idx) {
+            let rem_ns = dl.saturating_duration_since(now_inst).as_nanos() as u64;
+            let _ = multi.set_input_state(idx, ParticipationState::WaitingRelaunch);
+            let _ = multi.set_relaunch_deadline_ns(idx, Some(base_ns.saturating_add(rem_ns)));
+        }
+    }
+}
+
 fn build_software_mix_engine(
     request: CaptureRequest,
     streams: Vec<Option<PlatformStream>>,
@@ -143,7 +188,7 @@ fn build_software_mix_engine(
         .unwrap_or(8)
         .max(8);
 
-    let multi = match MultiInputManager::new_heterogeneous_with_budget(
+    let mut multi = match MultiInputManager::new_heterogeneous_with_budget(
         request,
         per_input,
         block_frames,
@@ -160,21 +205,16 @@ fn build_software_mix_engine(
         }
     };
 
-    for (idx, s) in streams.iter().enumerate() {
-        if s.is_some() {
-            let _ = multi.set_input_state(idx, ParticipationState::Active);
-        } else if wait_deadlines.get(idx).and_then(|d| *d).is_some() {
-            let _ = multi.set_input_state(idx, ParticipationState::WaitingRelaunch);
-        }
-    }
+    let mut subscriptions = Vec::with_capacity(streams.len());
+    sync_software_mix_subscriptions(&mut multi, &streams, &wait_deadlines, &mut subscriptions);
 
     Ok(PlatformExecutionEngine::SoftwareMix {
         block_frames,
         multi: Box::new(multi),
         streams,
+        subscriptions,
         last_active_at,
         wait_deadlines,
-        started_at: Instant::now(),
         in_bytes_scratch: vec![0u8; MAX_FRAMES_PER_SLOT * max_in_stride],
     })
 }
@@ -224,8 +264,18 @@ impl PlatformManager {
                     }
                 };
                 resolve_pinned_capture_target(target, &initial.native_format.endpoint);
+                let resolved_req = request.clone().with_targets(resolved_targets.clone());
+                let post_stage = match build_passthrough_stage(&resolved_req, &initial, &budget) {
+                    Ok(st) => st,
+                    Err(err) => {
+                        initial.stop(Stop::Abort);
+                        let _ = initial.wait_cleanup(cleanup_timeout);
+                        return Err(err);
+                    }
+                };
                 PlatformExecutionEngine::PassThrough {
                     stream: Some(Box::new(initial)),
+                    post_stage,
                     waiting_relaunch: false,
                     wait_deadline: None,
                 }
@@ -257,7 +307,7 @@ impl PlatformManager {
                         Ok(stream) => {
                             resolve_pinned_capture_target(target, &stream.native_format.endpoint);
                             streams.push(Some(stream));
-                            last_active_at.push(Some(Instant::now()));
+                            last_active_at.push(None);
                             wait_deadlines.push(None);
                         }
                         Err((cleanup, err)) => {
@@ -308,6 +358,7 @@ impl PlatformManager {
             session_counter: 1,
             segment_counter: 1,
             stopped: false,
+            aborted: false,
             terminal_error: None,
             read_lock: Mutex::new(()),
         };
@@ -327,8 +378,18 @@ impl PlatformManager {
         let engine = if plan.combine_resolution == CombineResolution::PassThrough(BackendId::Wasapi)
             && streams.len() == 1
         {
+            let stream = streams.into_iter().next().unwrap();
+            let post_stage = match build_passthrough_stage(&request, &stream, &shared_budget) {
+                Ok(st) => st,
+                Err(err) => {
+                    stream.stop(Stop::Abort);
+                    let _ = stream.wait_cleanup(cleanup_timeout);
+                    return Err(err);
+                }
+            };
             PlatformExecutionEngine::PassThrough {
-                stream: streams.into_iter().next().map(Box::new),
+                stream: Some(Box::new(stream)),
+                post_stage,
                 waiting_relaunch: false,
                 wait_deadline: None,
             }
@@ -337,7 +398,7 @@ impl PlatformManager {
             build_software_mix_engine(
                 request.clone(),
                 streams.into_iter().map(Some).collect(),
-                vec![Some(Instant::now()); len],
+                vec![None; len],
                 vec![None; len],
                 shared_budget.clone(),
                 cleanup_timeout,
@@ -362,6 +423,7 @@ impl PlatformManager {
             session_counter: 1,
             segment_counter: 1,
             stopped: false,
+            aborted: false,
             terminal_error: None,
             read_lock: Mutex::new(()),
         })
@@ -407,7 +469,9 @@ impl PlatformManager {
             return Err(CapabilityError::Stopped);
         }
         match &mut self.engine {
-            PlatformExecutionEngine::PassThrough { stream, .. } => {
+            PlatformExecutionEngine::PassThrough {
+                stream, post_stage, ..
+            } => {
                 let target = self
                     .request
                     .targets()
@@ -417,6 +481,9 @@ impl PlatformManager {
                     || target.default_device_mode() != DefaultDeviceMode::Follow
                 {
                     return Err(CapabilityError::InvalidTarget);
+                }
+                if let Some(st) = post_stage.as_mut() {
+                    st.detach_stream();
                 }
                 let old_pcm = stream.as_ref().map(|s| s.native_format.pcm.clone());
                 if let Some(old) = stream.take() {
@@ -433,13 +500,26 @@ impl PlatformManager {
                     self.terminal_error = Some(ManagerError::Unsupported);
                     return Err(CapabilityError::FormatChangeRejected);
                 }
+                if let Some(st) = post_stage.as_mut()
+                    && let Err(err) =
+                        st.reset_for_stream(next.native_format.pcm.clone(), next.ready_signal())
+                {
+                    next.stop(Stop::Abort);
+                    let _ = next.wait_cleanup(self.cleanup_timeout);
+                    self.terminal_error = Some(err);
+                    return Err(map_manager_error(err));
+                }
+                let boundary_fmt = post_stage.as_ref().map_or_else(
+                    || next.native_format.pcm.clone(),
+                    |st| st.output_format().clone(),
+                );
                 self.session_counter = self.session_counter.saturating_add(1);
                 self.segment_counter = self.segment_counter.saturating_add(1);
                 self.pending_boundary = Some(SessionBoundary {
                     session: self.session_counter,
                     segment: self.segment_counter,
                     kind: BoundaryKind::DeviceChanged,
-                    format: next.native_format.pcm.clone(),
+                    format: boundary_fmt,
                     device_id: Some(next.native_format.endpoint.clone()),
                     identity: None,
                 });
@@ -449,6 +529,7 @@ impl PlatformManager {
             PlatformExecutionEngine::SoftwareMix {
                 multi,
                 streams,
+                subscriptions,
                 last_active_at,
                 in_bytes_scratch,
                 ..
@@ -481,6 +562,7 @@ impl PlatformManager {
                     self.terminal_error = Some(ManagerError::Unsupported);
                     return Err(CapabilityError::FormatChangeRejected);
                 }
+                subscriptions[idx] = None;
                 if let Some(old) = streams[idx].take() {
                     old.stop(Stop::Drain);
                     let _ = old.wait_cleanup(self.cleanup_timeout);
@@ -489,9 +571,11 @@ impl PlatformManager {
                 if in_bytes_scratch.len() < MAX_FRAMES_PER_SLOT * stride {
                     in_bytes_scratch.resize(MAX_FRAMES_PER_SLOT * stride, 0);
                 }
+                let sub = multi.session_notifier().subscribe(next.ready_signal()).ok();
                 streams[idx] = Some(next);
-                last_active_at[idx] = Some(Instant::now());
-                let _ = multi.set_input_state(idx, ParticipationState::Active);
+                subscriptions[idx] = sub;
+                last_active_at[idx] = None;
+                let _ = multi.set_input_state(idx, ParticipationState::Starting);
                 self.reconcile_software_mix_after_stream_change()?;
                 self.segment_counter = self.segment_counter.saturating_add(1);
                 Ok(true)
@@ -527,6 +611,7 @@ impl PlatformManager {
                 // Preserve live streams while rebuilding at the promoted working format.
                 let PlatformExecutionEngine::SoftwareMix {
                     streams,
+                    subscriptions,
                     last_active_at,
                     wait_deadlines,
                     ..
@@ -534,6 +619,7 @@ impl PlatformManager {
                 else {
                     unreachable!()
                 };
+                subscriptions.clear();
                 let taken_streams = std::mem::take(streams);
                 let taken_active = std::mem::take(last_active_at);
                 let taken_deadlines = std::mem::take(wait_deadlines);
@@ -577,7 +663,9 @@ impl PlatformManager {
         };
 
         match &mut self.engine {
-            PlatformExecutionEngine::PassThrough { stream, .. } => {
+            PlatformExecutionEngine::PassThrough {
+                stream, post_stage, ..
+            } => {
                 let target = self
                     .request
                     .targets()
@@ -588,6 +676,9 @@ impl PlatformManager {
                     || target.default_device_mode() != DefaultDeviceMode::Follow
                 {
                     return Err(CapabilityError::InvalidTarget);
+                }
+                if let Some(st) = post_stage.as_mut() {
+                    st.detach_stream();
                 }
                 let old_pcm = stream.as_ref().map(|s| s.native_format.pcm.clone());
                 if let Some(old) = stream.take() {
@@ -627,13 +718,26 @@ impl PlatformManager {
                     self.terminal_error = Some(ManagerError::Unsupported);
                     return Err(CapabilityError::FormatChangeRejected);
                 }
+                if let Some(st) = post_stage.as_mut()
+                    && let Err(err) =
+                        st.reset_for_stream(next.native_format.pcm.clone(), next.ready_signal())
+                {
+                    next.stop(Stop::Abort);
+                    let _ = next.wait_cleanup(self.cleanup_timeout);
+                    self.terminal_error = Some(err);
+                    return Err(map_manager_error(err));
+                }
+                let boundary_fmt = post_stage.as_ref().map_or_else(
+                    || next.native_format.pcm.clone(),
+                    |st| st.output_format().clone(),
+                );
                 self.session_counter = self.session_counter.saturating_add(1);
                 self.segment_counter = self.segment_counter.saturating_add(1);
                 self.pending_boundary = Some(SessionBoundary {
                     session: self.session_counter,
                     segment: self.segment_counter,
                     kind: BoundaryKind::DeviceChanged,
-                    format: next.native_format.pcm.clone(),
+                    format: boundary_fmt,
                     device_id: Some(next.native_format.endpoint.clone()),
                     identity: None,
                 });
@@ -643,6 +747,7 @@ impl PlatformManager {
             PlatformExecutionEngine::SoftwareMix {
                 multi,
                 streams,
+                subscriptions,
                 last_active_at,
                 in_bytes_scratch,
                 ..
@@ -669,6 +774,7 @@ impl PlatformManager {
                                 .get(idx)
                                 .map(|h| h.native_format().clone())
                         });
+                    subscriptions[idx] = None;
                     if let Some(old) = streams[idx].take() {
                         old.stop(Stop::Drain);
                         if !old.wait_cleanup(self.cleanup_timeout) {
@@ -710,9 +816,11 @@ impl PlatformManager {
                     if in_bytes_scratch.len() < MAX_FRAMES_PER_SLOT * stride {
                         in_bytes_scratch.resize(MAX_FRAMES_PER_SLOT * stride, 0);
                     }
+                    let sub = multi.session_notifier().subscribe(next.ready_signal()).ok();
                     streams[idx] = Some(next);
-                    last_active_at[idx] = Some(Instant::now());
-                    let _ = multi.set_input_state(idx, ParticipationState::Active);
+                    subscriptions[idx] = sub;
+                    last_active_at[idx] = None;
+                    let _ = multi.set_input_state(idx, ParticipationState::Starting);
                     switched += 1;
                 }
                 if switched > 0 {
@@ -817,6 +925,7 @@ impl PlatformManager {
 
         if let PlatformExecutionEngine::PassThrough {
             stream,
+            post_stage,
             waiting_relaunch,
             wait_deadline,
         } = &mut self.engine
@@ -828,6 +937,7 @@ impl PlatformManager {
                 && cur_target.backend() == new_target.backend()
                 && cur_target.scope() == new_target.scope()
                 && cur_target.default_device_mode() == new_target.default_device_mode()
+                && (cur_target.gain() - new_target.gain()).abs() <= 1e-6
             {
                 let updated = cur_target
                     .clone()
@@ -854,25 +964,39 @@ impl PlatformManager {
                     return Err(err);
                 }
             };
+            *post_stage = None;
             if let Some(old) = stream.take() {
                 old.stop(Stop::Drain);
                 let _ = old.wait_cleanup(self.cleanup_timeout);
             }
             resolve_pinned_capture_target(&mut new_target, &next.native_format.endpoint);
+            let next_req = self.request.clone().with_targets(vec![new_target.clone()]);
+            let next_stage = match build_passthrough_stage(&next_req, &next, &self.budget) {
+                Ok(st) => st,
+                Err(err) => {
+                    next.stop(Stop::Abort);
+                    let _ = next.wait_cleanup(self.cleanup_timeout);
+                    return Err(err);
+                }
+            };
+            let boundary_fmt = next_stage.as_ref().map_or_else(
+                || next.native_format.pcm.clone(),
+                |st| st.output_format().clone(),
+            );
             self.session_counter = self.session_counter.saturating_add(1);
             self.segment_counter = self.segment_counter.saturating_add(1);
             self.pending_boundary = Some(SessionBoundary {
                 session: self.session_counter,
                 segment: self.segment_counter,
                 kind: BoundaryKind::ConfigurationChanged,
-                format: next.native_format.pcm.clone(),
+                format: boundary_fmt,
                 device_id: Some(next.native_format.endpoint.clone()),
                 identity: new_target.process_identity(),
             });
             *stream = Some(Box::new(next));
+            *post_stage = next_stage;
             *waiting_relaunch = false;
             *wait_deadline = None;
-            let next_req = self.request.clone().with_targets(vec![new_target]);
             self.plan = resolve_windows_plan(&next_req, self.timing).unwrap_or(new_plan);
             self.request = next_req;
             self.refresh_default_observers();
@@ -882,6 +1006,7 @@ impl PlatformManager {
         if let PlatformExecutionEngine::SoftwareMix {
             multi,
             streams,
+            subscriptions,
             last_active_at,
             wait_deadlines,
             in_bytes_scratch,
@@ -978,6 +1103,7 @@ impl PlatformManager {
 
             match multi.reconfigure_targets_with_formats(new_targets.clone(), per_input) {
                 Ok(mapping) => {
+                    subscriptions.clear();
                     let mut next_streams = Vec::with_capacity(new_targets.len());
                     let mut next_last_active = Vec::with_capacity(new_targets.len());
                     let mut next_wait_deadlines = Vec::with_capacity(new_targets.len());
@@ -988,25 +1114,17 @@ impl PlatformManager {
                                 .get_mut(old_idx)
                                 .and_then(Option::take)
                                 .or_else(|| newly_opened[new_idx].take());
-                            let retained_active = last_active_at
-                                .get_mut(old_idx)
-                                .and_then(Option::take)
-                                .or_else(|| Some(Instant::now()));
+                            let retained_active =
+                                last_active_at.get_mut(old_idx).and_then(Option::take);
                             let retained_deadline =
                                 wait_deadlines.get_mut(old_idx).and_then(Option::take);
-                            if retained_stream.is_some() {
-                                let _ = multi.set_input_state(new_idx, ParticipationState::Active);
-                            }
                             next_streams.push(retained_stream);
                             next_last_active.push(retained_active);
                             next_wait_deadlines.push(retained_deadline);
                         } else {
                             let opened = newly_opened[new_idx].take();
-                            if opened.is_some() {
-                                let _ = multi.set_input_state(new_idx, ParticipationState::Active);
-                            }
                             next_streams.push(opened);
-                            next_last_active.push(Some(Instant::now()));
+                            next_last_active.push(None);
                             next_wait_deadlines.push(None);
                         }
                     }
@@ -1031,26 +1149,29 @@ impl PlatformManager {
                         in_bytes_scratch.resize(MAX_FRAMES_PER_SLOT * max_stride, 0);
                     }
 
+                    sync_software_mix_subscriptions(
+                        multi,
+                        &next_streams,
+                        &next_wait_deadlines,
+                        subscriptions,
+                    );
                     *streams = next_streams;
                     *last_active_at = next_last_active;
                     *wait_deadlines = next_wait_deadlines;
                 }
                 Err(ManagerError::WorkingFormatChanged) => {
+                    subscriptions.clear();
                     let mut next_streams = Vec::with_capacity(new_targets.len());
                     let mut next_last_active = Vec::with_capacity(new_targets.len());
                     let mut next_wait_deadlines = Vec::with_capacity(new_targets.len());
                     for new_idx in 0..new_targets.len() {
                         if let Some(old_idx) = planned_old_slot[new_idx] {
                             next_streams.push(streams[old_idx].take());
-                            next_last_active.push(
-                                last_active_at[old_idx]
-                                    .take()
-                                    .or_else(|| Some(Instant::now())),
-                            );
+                            next_last_active.push(last_active_at[old_idx].take());
                             next_wait_deadlines.push(wait_deadlines[old_idx].take());
                         } else {
                             next_streams.push(newly_opened[new_idx].take());
-                            next_last_active.push(Some(Instant::now()));
+                            next_last_active.push(None);
                             next_wait_deadlines.push(None);
                         }
                     }
@@ -1095,12 +1216,14 @@ impl PlatformManager {
             CombineResolution::CspaMixer => {
                 let PlatformExecutionEngine::PassThrough {
                     stream: old_pt_stream,
+                    post_stage: old_post_stage,
                     waiting_relaunch,
                     wait_deadline,
                 } = &mut self.engine
                 else {
                     return Err(CapabilityError::NotImplemented);
                 };
+                *old_post_stage = None;
                 let old_t = &self.request.targets()[0];
                 let reusable_new_idx = new_targets.iter().position(|nt| {
                     old_t.logical_id() == nt.logical_id()
@@ -1191,7 +1314,7 @@ impl PlatformManager {
                 {
                     if Some(idx) == reusable_new_idx {
                         next_streams.push(old_pt_stream.take().map(|b| *b));
-                        next_active.push(Some(Instant::now()));
+                        next_active.push(None);
                         next_deadlines.push(if *waiting_relaunch {
                             *wait_deadline
                         } else {
@@ -1199,7 +1322,7 @@ impl PlatformManager {
                         });
                     } else {
                         next_streams.push(opened_slot.take());
-                        next_active.push(Some(Instant::now()));
+                        next_active.push(None);
                         next_deadlines.push(None);
                     }
                 }
@@ -1229,12 +1352,14 @@ impl PlatformManager {
                 let PlatformExecutionEngine::SoftwareMix {
                     multi,
                     streams,
+                    subscriptions,
                     wait_deadlines,
                     ..
                 } = &mut self.engine
                 else {
                     return Err(CapabilityError::NotImplemented);
                 };
+                subscriptions.clear();
                 let mut new_target = new_targets.remove(0);
                 let old_targets = self.request.targets();
                 let reusable_old_idx = old_targets.iter().enumerate().find_map(|(idx, ot)| {
@@ -1279,24 +1404,34 @@ impl PlatformManager {
                     let _ = retired.wait_cleanup(self.cleanup_timeout);
                 }
 
+                let next_req = self.request.clone().with_targets(vec![new_target.clone()]);
+                let post_stage = if let Some(ref st) = pt_stream {
+                    build_passthrough_stage(&next_req, st, &self.budget)?
+                } else {
+                    None
+                };
                 self.session_counter = self.session_counter.saturating_add(1);
                 self.segment_counter = self.segment_counter.saturating_add(1);
                 if let Some(ref st) = pt_stream {
+                    let boundary_fmt = post_stage.as_ref().map_or_else(
+                        || st.native_format.pcm.clone(),
+                        |ps| ps.output_format().clone(),
+                    );
                     self.pending_boundary = Some(SessionBoundary {
                         session: self.session_counter,
                         segment: self.segment_counter,
                         kind: BoundaryKind::ConfigurationChanged,
-                        format: st.native_format.pcm.clone(),
+                        format: boundary_fmt,
                         device_id: Some(st.native_format.endpoint.clone()),
                         identity: new_target.process_identity(),
                     });
                 }
                 self.engine = PlatformExecutionEngine::PassThrough {
                     stream: pt_stream.map(Box::new),
+                    post_stage,
                     waiting_relaunch: pt_waiting,
                     wait_deadline: pt_deadline,
                 };
-                let next_req = self.request.clone().with_targets(vec![new_target]);
                 self.plan = resolve_windows_plan(&next_req, self.timing).unwrap_or(new_plan);
                 self.request = next_req;
                 self.refresh_default_observers();
@@ -1333,6 +1468,7 @@ impl PlatformManager {
         match &mut self.engine {
             PlatformExecutionEngine::PassThrough {
                 stream,
+                post_stage,
                 waiting_relaunch,
                 wait_deadline,
             } => {
@@ -1355,6 +1491,9 @@ impl PlatformManager {
                 {
                     self.terminal_error = Some(ManagerError::InvalidObservation);
                     return Err(CapabilityError::InvalidTarget);
+                }
+                if let Some(st) = post_stage.as_mut() {
+                    st.detach_stream();
                 }
                 if let Some(old) = stream.take() {
                     old.stop_checked(Stop::Drain)?;
@@ -1380,6 +1519,19 @@ impl PlatformManager {
                         return Err(err);
                     }
                 };
+                if let Some(st) = post_stage.as_mut()
+                    && let Err(err) =
+                        st.reset_for_stream(next.native_format.pcm.clone(), next.ready_signal())
+                {
+                    next.stop(Stop::Abort);
+                    let _ = next.wait_cleanup(self.cleanup_timeout);
+                    self.terminal_error = Some(err);
+                    return Err(map_manager_error(err));
+                }
+                let boundary_fmt = post_stage.as_ref().map_or_else(
+                    || next.native_format.pcm.clone(),
+                    |st| st.output_format().clone(),
+                );
                 self.session_counter = self.session_counter.saturating_add(1);
                 self.segment_counter = self.segment_counter.saturating_add(1);
                 *waiting_relaunch = false;
@@ -1388,7 +1540,7 @@ impl PlatformManager {
                     session: self.session_counter,
                     segment: self.segment_counter,
                     kind: BoundaryKind::ConfigurationChanged,
-                    format: next.native_format.pcm.clone(),
+                    format: boundary_fmt,
                     device_id: Some(next.native_format.endpoint.clone()),
                     identity: Some(cand_id),
                 });
@@ -1399,6 +1551,7 @@ impl PlatformManager {
             PlatformExecutionEngine::SoftwareMix {
                 multi,
                 streams,
+                subscriptions,
                 last_active_at,
                 wait_deadlines,
                 ..
@@ -1418,6 +1571,7 @@ impl PlatformManager {
                 {
                     return Err(CapabilityError::InvalidTarget);
                 }
+                subscriptions[target_index] = None;
                 if let Some(old) = streams[target_index].take() {
                     old.stop(Stop::Drain);
                     let _ = old.wait_cleanup(self.cleanup_timeout);
@@ -1439,160 +1593,174 @@ impl PlatformManager {
                         return Err(err);
                     }
                 };
+                let sub = multi.session_notifier().subscribe(next.ready_signal()).ok();
                 let mut next_targets = self.request.targets().to_vec();
                 next_targets[target_index] = updated_target;
                 self.request = self.request.clone().with_targets(next_targets);
                 streams[target_index] = Some(next);
-                last_active_at[target_index] = Some(Instant::now());
+                subscriptions[target_index] = sub;
+                last_active_at[target_index] = None;
                 wait_deadlines[target_index] = None;
-                let _ = multi.set_input_state(target_index, ParticipationState::Active);
+                let _ = multi.set_relaunch_deadline_ns(target_index, None);
+                let _ = multi.set_input_state(target_index, ParticipationState::Starting);
                 self.segment_counter = self.segment_counter.saturating_add(1);
                 Ok(())
             }
         }
     }
 
-    fn drain_software_mix_inputs(&mut self, timeout: Duration, cancel: &Cancellation) -> u64 {
-        let targets_ref = &self.request;
-        let cleanup_timeout = self.cleanup_timeout;
-        let PlatformExecutionEngine::SoftwareMix {
-            block_frames,
-            multi,
-            streams,
-            last_active_at,
-            wait_deadlines,
-            started_at,
-            in_bytes_scratch,
-        } = &mut self.engine
-        else {
-            return 0;
-        };
-
+    #[allow(clippy::too_many_arguments)]
+    fn drain_software_mix_once(
+        targets_ref: &CaptureRequest,
+        manager_stopped: bool,
+        cleanup_timeout: Duration,
+        mix_quantum: usize,
+        multi: &mut MultiInputManager,
+        streams: &mut [Option<PlatformStream>],
+        subscriptions: &mut [Option<SessionSubscription>],
+        last_active_at: &mut [Option<Instant>],
+        wait_deadlines: &mut [Option<Instant>],
+        in_bytes_scratch: &mut Vec<u8>,
+        cancel: &Cancellation,
+        now_ns: u64,
+    ) {
         let working_rate = u64::from(multi.working_format().rate().max(1));
-        let mix_quantum = *block_frames;
-        let call_started = Instant::now();
+        let max_buf_pkts = 6usize;
+        let idle_grace = Duration::from_nanos(
+            targets_ref
+                .mixer_config()
+                .idle_grace_ns
+                .max(targets_ref.mixer_config().alignment_window_ns),
+        );
 
-        loop {
-            let any_recently_active = last_active_at
-                .iter()
-                .any(|t| t.is_some_and(|inst| inst.elapsed() < Duration::from_millis(80)));
-            let mut waited_on_idle_leader = false;
-            let mut pushed_any = false;
+        for idx in 0..streams.len() {
+            if let Some(deadline) = wait_deadlines[idx]
+                && Instant::now() >= deadline
+            {
+                wait_deadlines[idx] = None;
+                let _ = multi.set_relaunch_deadline_ns(idx, None);
+                let _ = multi.set_input_state(idx, ParticipationState::Exited);
+            }
 
-            for idx in 0..streams.len() {
-                if let Some(deadline) = wait_deadlines[idx]
-                    && Instant::now() >= deadline
-                {
-                    wait_deadlines[idx] = None;
-                    let _ = multi.set_input_state(idx, ParticipationState::Failed(9));
-                }
-                let already_queued = multi
-                    .input_handles()
-                    .get(idx)
-                    .and_then(|h| h.snapshot())
-                    .map_or(0, |s| s.queued_packets);
-                if already_queued > 0 {
-                    pushed_any = true;
-                    continue;
-                }
+            let mut cur_queued = multi
+                .input_handles()
+                .get(idx)
+                .and_then(InputStatusHandle::snapshot)
+                .map_or(0, |s| s.queued_packets);
+            let cur_state = multi
+                .input_handles()
+                .get(idx)
+                .and_then(InputStatusHandle::snapshot)
+                .map(|s| s.participation_state);
 
-                let mut target_exited = false;
-                let mut target_failed = false;
-                if let Some(stream) = &mut streams[idx] {
-                    let bpf = stream.native_format.pcm.bytes_per_frame();
-                    let stream_rate = u64::from(stream.native_format.pcm.rate().max(1));
-                    let is_resampled = stream_rate != working_rate;
-                    let in_quantum = ((stream_rate * mix_quantum as u64).div_ceil(working_rate)
-                        as usize)
-                        .clamp(1, MAX_FRAMES_PER_SLOT);
-                    let dst_bytes = in_quantum * bpf;
-                    if in_bytes_scratch.len() < dst_bytes {
-                        in_bytes_scratch.resize(dst_bytes, 0);
+            let mut target_exited = false;
+            let mut target_failed = false;
+            if let Some(stream) = &mut streams[idx] {
+                let bpf = stream.native_format.pcm.bytes_per_frame();
+                let stream_rate = u64::from(stream.native_format.pcm.rate().max(1));
+                let is_resampled = stream_rate != working_rate;
+                let base_quantum = ((stream_rate * mix_quantum as u64).div_ceil(working_rate)
+                    as usize)
+                    .clamp(1, MAX_FRAMES_PER_SLOT);
+
+                while cur_queued < max_buf_pkts {
+                    let pull_frames = if is_resampled
+                        && cur_queued == 0
+                        && cur_state == Some(ParticipationState::Starting)
+                    {
+                        base_quantum.saturating_add(32).min(MAX_FRAMES_PER_SLOT)
+                    } else {
+                        base_quantum
+                    };
+                    let pull_bytes = pull_frames * bpf;
+                    if in_bytes_scratch.len() < pull_bytes {
+                        in_bytes_scratch.resize(pull_bytes, 0);
                     }
-                    let max_passes = if is_resampled { 3 } else { 2 };
-
-                    for pass in 0..max_passes {
-                        let is_this_active = last_active_at[idx]
-                            .is_some_and(|inst| inst.elapsed() < Duration::from_millis(80));
-                        let stream_timeout = if pass > 0 {
-                            timeout.min(Duration::from_millis(12))
-                        } else if is_this_active {
-                            timeout.min(Duration::from_millis(20))
-                        } else if !any_recently_active && !pushed_any && !waited_on_idle_leader {
-                            waited_on_idle_leader = true;
-                            timeout.min(Duration::from_millis(10))
-                        } else {
-                            Duration::ZERO
-                        };
-
-                        match stream.read_into_with_cancel(
-                            &mut in_bytes_scratch[..dst_bytes],
-                            in_quantum,
-                            stream_timeout,
-                            cancel.clone(),
-                        ) {
-                            Ok(res) if res.frames > 0 => {
-                                last_active_at[idx] = Some(Instant::now());
-                                let now_ns = started_at.elapsed().as_nanos() as u64;
-                                let stamp = res.first_packet.and_then(|a| a.header.timestamp);
-                                if multi
-                                    .push_raw_input_bytes(
-                                        idx,
-                                        &in_bytes_scratch[..res.frames * bpf],
-                                        stamp,
-                                        now_ns,
-                                    )
-                                    .is_err()
+                    match stream.read_into_with_cancel(
+                        &mut in_bytes_scratch[..pull_bytes],
+                        pull_frames,
+                        Duration::ZERO,
+                        cancel.clone(),
+                    ) {
+                        Ok(res) if res.frames > 0 => {
+                            last_active_at[idx] = Some(Instant::now());
+                            let stamp = res.first_packet.and_then(|a| a.header.timestamp);
+                            if multi
+                                .push_raw_input_bytes(
+                                    idx,
+                                    &in_bytes_scratch[..res.frames * bpf],
+                                    stamp,
+                                    now_ns,
+                                )
+                                .is_err()
+                            {
+                                target_failed = true;
+                                break;
+                            }
+                            if res.reason == PartialReason::Eof {
+                                if cur_queued == 0
+                                    && multi
+                                        .input_handles()
+                                        .get(idx)
+                                        .and_then(InputStatusHandle::snapshot)
+                                        .map_or(0, |s| s.queued_packets)
+                                        == 0
                                 {
-                                    target_failed = true;
-                                    break;
-                                }
-                                if res.reason == PartialReason::Eof {
                                     target_exited = true;
-                                    break;
                                 }
-                                let now_queued = multi
-                                    .input_handles()
-                                    .get(idx)
-                                    .and_then(|h| h.snapshot())
-                                    .map_or(0, |s| s.queued_packets);
-                                if now_queued > 0 {
-                                    pushed_any = true;
-                                    break;
-                                }
+                                break;
                             }
-                            Ok(res) if res.reason == PartialReason::Boundary => continue,
-                            Ok(res) if res.reason == PartialReason::Eof => {
+                            cur_queued = multi
+                                .input_handles()
+                                .get(idx)
+                                .and_then(InputStatusHandle::snapshot)
+                                .map_or(0, |s| s.queued_packets);
+                        }
+                        Ok(res) if res.reason == PartialReason::Boundary => continue,
+                        Ok(res) if res.reason == PartialReason::Eof => {
+                            if cur_queued == 0 {
                                 target_exited = true;
-                                break;
                             }
-                            Ok(res) if matches!(res.reason, PartialReason::Failure(_)) => {
-                                target_failed = true;
-                                break;
+                            break;
+                        }
+                        Ok(res) if matches!(res.reason, PartialReason::Failure(_)) => {
+                            target_failed = true;
+                            break;
+                        }
+                        Ok(_) => {
+                            if cur_queued == 0
+                                && matches!(
+                                    cur_state,
+                                    Some(
+                                        ParticipationState::Starting
+                                            | ParticipationState::Active
+                                            | ParticipationState::Late
+                                    )
+                                )
+                                && last_active_at[idx]
+                                    .is_some_and(|inst| inst.elapsed() >= idle_grace)
+                            {
+                                let _ = multi.set_input_state(idx, ParticipationState::Idle);
                             }
-                            Ok(_) => {
-                                if pass == 0
-                                    && last_active_at[idx].is_none_or(|inst| {
-                                        inst.elapsed() >= Duration::from_millis(500)
-                                    })
-                                {
-                                    let _ = multi.set_input_state(idx, ParticipationState::Idle);
-                                }
-                                break;
-                            }
-                            Err(_) => {
-                                target_failed = true;
-                                break;
-                            }
+                            break;
+                        }
+                        Err(_) => {
+                            target_failed = true;
+                            break;
                         }
                     }
                 }
+            }
 
-                if target_exited {
-                    if let Some(old) = streams[idx].take() {
-                        old.stop(Stop::Drain);
-                        let _ = old.wait_cleanup(cleanup_timeout);
-                    }
+            if target_exited {
+                subscriptions[idx] = None;
+                if let Some(old) = streams[idx].take() {
+                    old.stop(Stop::Drain);
+                    let _ = old.wait_cleanup(cleanup_timeout);
+                }
+                if manager_stopped {
+                    let _ = multi.set_input_state(idx, ParticipationState::Exited);
+                } else {
                     match targets_ref.targets()[idx].on_root_exit() {
                         OnRootExit::Stop => {
                             let _ = multi.set_input_state(idx, ParticipationState::Exited);
@@ -1601,30 +1769,21 @@ impl PlatformManager {
                             wait_deadlines[idx] =
                                 Some(Instant::now() + Duration::from_nanos(wait_timeout_ns));
                             let _ = multi.set_input_state(idx, ParticipationState::WaitingRelaunch);
+                            let _ = multi.set_relaunch_deadline_ns(
+                                idx,
+                                Some(now_ns.saturating_add(wait_timeout_ns)),
+                            );
                         }
                     }
-                } else if target_failed {
-                    if let Some(old) = streams[idx].take() {
-                        old.stop(Stop::Abort);
-                    }
-                    let _ = multi.set_input_state(idx, ParticipationState::Failed(13));
                 }
+            } else if target_failed {
+                subscriptions[idx] = None;
+                if let Some(old) = streams[idx].take() {
+                    old.stop(Stop::Abort);
+                }
+                let _ = multi.set_input_state(idx, ParticipationState::Failed(13));
             }
-
-            if pushed_any
-                || targets_ref.mixer_config().silence_on_idle
-                || timeout.is_zero()
-                || call_started.elapsed() >= timeout
-                || cancel.is_cancelled()
-            {
-                break;
-            }
-            thread::park_timeout(
-                Duration::from_millis(5).min(timeout.saturating_sub(call_started.elapsed())),
-            );
         }
-
-        started_at.elapsed().as_nanos() as u64
     }
 }
 
@@ -1663,9 +1822,12 @@ impl CaptureManagerBackend for PlatformManager {
 
     fn output_format(&self) -> Option<&Arc<Format>> {
         match &self.engine {
-            PlatformExecutionEngine::PassThrough { stream, .. } => {
-                stream.as_deref().map(AudioStreamBackend::format)
-            }
+            PlatformExecutionEngine::PassThrough {
+                stream, post_stage, ..
+            } => post_stage
+                .as_ref()
+                .map(|st| st.output_format())
+                .or_else(|| stream.as_deref().map(AudioStreamBackend::format)),
             PlatformExecutionEngine::SoftwareMix { multi, .. } => Some(multi.output_format()),
         }
     }
@@ -1782,7 +1944,7 @@ impl CaptureManagerBackend for PlatformManager {
             });
         }
 
-        if self.stopped {
+        if self.aborted {
             return Ok(ReadResult {
                 frames: 0,
                 chunks: Vec::new(),
@@ -1817,26 +1979,69 @@ impl CaptureManagerBackend for PlatformManager {
         }
         drop(_guard);
 
+        let manager_stopped = self.stopped;
         match &mut self.engine {
             PlatformExecutionEngine::PassThrough {
                 stream,
+                post_stage,
                 waiting_relaunch,
                 wait_deadline,
             } => {
-                let Some(active) = stream.as_mut() else {
-                    return Ok(ReadResult {
-                        frames: 0,
-                        chunks: Vec::new(),
-                        first_packet: None,
-                        last_packet: None,
-                        reason: PartialReason::Eof,
-                        control: None,
-                        copies: Default::default(),
-                    });
+                let relaunch_dl_ns = post_stage.as_mut().and_then(|st| {
+                    (*waiting_relaunch).then(|| {
+                        let now_ns = st.now_ns();
+                        let rem_ns = wait_deadline.map_or(0, |dl| {
+                            dl.saturating_duration_since(Instant::now()).as_nanos() as u64
+                        });
+                        now_ns.saturating_add(rem_ns)
+                    })
+                });
+                let res = if let Some(st) = post_stage.as_mut() {
+                    let (res, meta) = st.read_owned(
+                        stream.as_deref_mut(),
+                        frames,
+                        CallerWait::from_timeout(timeout),
+                        &cancel,
+                        self.segment_counter,
+                        relaunch_dl_ns,
+                    )?;
+                    self.last_metadata = Some(meta);
+                    res
+                } else {
+                    let Some(active) = stream.as_mut() else {
+                        return Ok(ReadResult {
+                            frames: 0,
+                            chunks: Vec::new(),
+                            first_packet: None,
+                            last_packet: None,
+                            reason: PartialReason::Eof,
+                            control: None,
+                            copies: Default::default(),
+                        });
+                    };
+                    let res = active.read_with_cancel(frames, timeout, cancel)?;
+                    if res.frames > 0 {
+                        self.last_metadata = Some(MixedBlockMetadata {
+                            membership_version: self.segment_counter,
+                            contributing_mask: 1,
+                            late_inputs: 0,
+                            failed_inputs: 0,
+                            nonfinite_inputs: 0,
+                            synthesized_silence: false,
+                            clipped_samples: 0,
+                            nonfinite_samples: 0,
+                            drift_slips: 0,
+                            skew_estimate_ns: Some(0),
+                            skew_uncertainty_ns: Some(0),
+                        });
+                    }
+                    res
                 };
-                let res = active.read_with_cancel(frames, timeout, cancel)?;
-                if res.reason == PartialReason::Eof
-                    && active.end_reason() == Some(EndReason::TargetExited)
+                if !manager_stopped
+                    && res.reason == PartialReason::Eof
+                    && stream
+                        .as_ref()
+                        .is_some_and(|a| a.end_reason() == Some(EndReason::TargetExited))
                     && let Some(t) = self.request.targets().first()
                     && let OnRootExit::Wait { wait_timeout_ns } = t.on_root_exit()
                     && !*waiting_relaunch
@@ -1844,45 +2049,41 @@ impl CaptureManagerBackend for PlatformManager {
                     *waiting_relaunch = true;
                     *wait_deadline = Some(Instant::now() + Duration::from_nanos(wait_timeout_ns));
                 }
-                if res.frames > 0 {
-                    self.last_metadata = Some(MixedBlockMetadata {
-                        membership_version: self.segment_counter,
-                        contributing_mask: 1,
-                        late_inputs: 0,
-                        failed_inputs: 0,
-                        nonfinite_inputs: 0,
-                        synthesized_silence: false,
-                        clipped_samples: 0,
-                        nonfinite_samples: 0,
-                        drift_slips: 0,
-                        skew_estimate_ns: Some(0),
-                        skew_uncertainty_ns: Some(0),
-                    });
-                }
                 Ok(res)
             }
-            PlatformExecutionEngine::SoftwareMix { multi, .. } => {
-                if let Some((res, meta)) = multi.try_pop_pending_owned(frames)? {
-                    self.last_metadata = Some(meta);
-                    return Ok(res);
-                }
-                let now_ns = self.drain_software_mix_inputs(timeout, &cancel);
-                if cancel.is_cancelled() {
-                    return Ok(ReadResult {
-                        frames: 0,
-                        chunks: Vec::new(),
-                        first_packet: None,
-                        last_packet: None,
-                        reason: PartialReason::Cancelled,
-                        control: None,
-                        copies: Default::default(),
-                    });
-                }
-                let align_ns = self.request.mixer_config().alignment_window_ns;
-                let PlatformExecutionEngine::SoftwareMix { multi, .. } = &self.engine else {
-                    unreachable!()
-                };
-                let (res, meta) = multi.read_mixed_owned(frames, now_ns, align_ns)?;
+            PlatformExecutionEngine::SoftwareMix {
+                block_frames,
+                multi,
+                streams,
+                subscriptions,
+                last_active_at,
+                wait_deadlines,
+                in_bytes_scratch,
+            } => {
+                let targets_ref = &self.request;
+                let cleanup_timeout = self.cleanup_timeout;
+                let mix_quantum = *block_frames;
+                let (res, meta) = multi.schedule_mixed_owned(
+                    frames,
+                    CallerWait::from_timeout(timeout),
+                    &cancel,
+                    |mgr, now_ns| {
+                        Self::drain_software_mix_once(
+                            targets_ref,
+                            manager_stopped,
+                            cleanup_timeout,
+                            mix_quantum,
+                            mgr,
+                            streams,
+                            subscriptions,
+                            last_active_at,
+                            wait_deadlines,
+                            in_bytes_scratch,
+                            &cancel,
+                            now_ns,
+                        );
+                    },
+                )?;
                 self.last_metadata = Some(meta);
                 Ok(res)
             }
@@ -1925,7 +2126,7 @@ impl CaptureManagerBackend for PlatformManager {
             });
         }
 
-        if self.stopped {
+        if self.aborted {
             return Ok(ReadResult {
                 frames: 0,
                 chunks: Vec::new(),
@@ -1960,26 +2161,70 @@ impl CaptureManagerBackend for PlatformManager {
         }
         drop(_guard);
 
+        let manager_stopped = self.stopped;
         match &mut self.engine {
             PlatformExecutionEngine::PassThrough {
                 stream,
+                post_stage,
                 waiting_relaunch,
                 wait_deadline,
             } => {
-                let Some(active) = stream.as_mut() else {
-                    return Ok(ReadResult {
-                        frames: 0,
-                        chunks: Vec::new(),
-                        first_packet: None,
-                        last_packet: None,
-                        reason: PartialReason::Eof,
-                        control: None,
-                        copies: Default::default(),
-                    });
+                let relaunch_dl_ns = post_stage.as_mut().and_then(|st| {
+                    (*waiting_relaunch).then(|| {
+                        let now_ns = st.now_ns();
+                        let rem_ns = wait_deadline.map_or(0, |dl| {
+                            dl.saturating_duration_since(Instant::now()).as_nanos() as u64
+                        });
+                        now_ns.saturating_add(rem_ns)
+                    })
+                });
+                let res = if let Some(st) = post_stage.as_mut() {
+                    let (res, meta) = st.read_into(
+                        stream.as_deref_mut(),
+                        destination,
+                        frames,
+                        CallerWait::from_timeout(timeout),
+                        &cancel,
+                        self.segment_counter,
+                        relaunch_dl_ns,
+                    )?;
+                    self.last_metadata = Some(meta);
+                    res
+                } else {
+                    let Some(active) = stream.as_mut() else {
+                        return Ok(ReadResult {
+                            frames: 0,
+                            chunks: Vec::new(),
+                            first_packet: None,
+                            last_packet: None,
+                            reason: PartialReason::Eof,
+                            control: None,
+                            copies: Default::default(),
+                        });
+                    };
+                    let res = active.read_into_with_cancel(destination, frames, timeout, cancel)?;
+                    if res.frames > 0 {
+                        self.last_metadata = Some(MixedBlockMetadata {
+                            membership_version: self.segment_counter,
+                            contributing_mask: 1,
+                            late_inputs: 0,
+                            failed_inputs: 0,
+                            nonfinite_inputs: 0,
+                            synthesized_silence: false,
+                            clipped_samples: 0,
+                            nonfinite_samples: 0,
+                            drift_slips: 0,
+                            skew_estimate_ns: Some(0),
+                            skew_uncertainty_ns: Some(0),
+                        });
+                    }
+                    res
                 };
-                let res = active.read_into_with_cancel(destination, frames, timeout, cancel)?;
-                if res.reason == PartialReason::Eof
-                    && active.end_reason() == Some(EndReason::TargetExited)
+                if !manager_stopped
+                    && res.reason == PartialReason::Eof
+                    && stream
+                        .as_ref()
+                        .is_some_and(|a| a.end_reason() == Some(EndReason::TargetExited))
                     && let Some(t) = self.request.targets().first()
                     && let OnRootExit::Wait { wait_timeout_ns } = t.on_root_exit()
                     && !*waiting_relaunch
@@ -1987,49 +2232,42 @@ impl CaptureManagerBackend for PlatformManager {
                     *waiting_relaunch = true;
                     *wait_deadline = Some(Instant::now() + Duration::from_nanos(wait_timeout_ns));
                 }
-                if res.frames > 0 {
-                    self.last_metadata = Some(MixedBlockMetadata {
-                        membership_version: self.segment_counter,
-                        contributing_mask: 1,
-                        late_inputs: 0,
-                        failed_inputs: 0,
-                        nonfinite_inputs: 0,
-                        synthesized_silence: false,
-                        clipped_samples: 0,
-                        nonfinite_samples: 0,
-                        drift_slips: 0,
-                        skew_estimate_ns: Some(0),
-                        skew_uncertainty_ns: Some(0),
-                    });
-                }
                 Ok(res)
             }
-            PlatformExecutionEngine::SoftwareMix { multi, .. } => {
-                let out_stride = multi.output_format().bytes_per_frame();
-                if destination.len() < frames.saturating_mul(out_stride) {
-                    return Err(ReadError::InvalidDestination);
-                }
-                if let Some((res, meta)) = multi.try_pop_pending_into(destination, frames)? {
-                    self.last_metadata = Some(meta);
-                    return Ok(res);
-                }
-                let now_ns = self.drain_software_mix_inputs(timeout, &cancel);
-                if cancel.is_cancelled() {
-                    return Ok(ReadResult {
-                        frames: 0,
-                        chunks: Vec::new(),
-                        first_packet: None,
-                        last_packet: None,
-                        reason: PartialReason::Cancelled,
-                        control: None,
-                        copies: Default::default(),
-                    });
-                }
-                let align_ns = self.request.mixer_config().alignment_window_ns;
-                let PlatformExecutionEngine::SoftwareMix { multi, .. } = &self.engine else {
-                    unreachable!()
-                };
-                let (res, meta) = multi.read_mixed_into(destination, frames, now_ns, align_ns)?;
+            PlatformExecutionEngine::SoftwareMix {
+                block_frames,
+                multi,
+                streams,
+                subscriptions,
+                last_active_at,
+                wait_deadlines,
+                in_bytes_scratch,
+            } => {
+                let targets_ref = &self.request;
+                let cleanup_timeout = self.cleanup_timeout;
+                let mix_quantum = *block_frames;
+                let (res, meta) = multi.schedule_mixed_into(
+                    destination,
+                    frames,
+                    CallerWait::from_timeout(timeout),
+                    &cancel,
+                    |mgr, now_ns| {
+                        Self::drain_software_mix_once(
+                            targets_ref,
+                            manager_stopped,
+                            cleanup_timeout,
+                            mix_quantum,
+                            mgr,
+                            streams,
+                            subscriptions,
+                            last_active_at,
+                            wait_deadlines,
+                            in_bytes_scratch,
+                            &cancel,
+                            now_ns,
+                        );
+                    },
+                )?;
                 self.last_metadata = Some(meta);
                 Ok(res)
             }
@@ -2038,22 +2276,30 @@ impl CaptureManagerBackend for PlatformManager {
 
     fn stop(&mut self, mode: Stop) {
         self.stopped = true;
-        self.default_observer = None;
-        self.default_input_observer = None;
         if mode == Stop::Abort {
+            self.aborted = true;
             self.pending_boundary = None;
         }
+        self.default_observer = None;
+        self.default_input_observer = None;
         if let Some(cleanup) = &self.pending_cleanup {
-            cleanup.cancel();
+            cleanup.request_stop();
         }
         match &mut self.engine {
             PlatformExecutionEngine::PassThrough {
                 stream,
+                post_stage,
                 waiting_relaunch,
                 wait_deadline,
             } => {
                 *waiting_relaunch = false;
                 *wait_deadline = None;
+                if let Some(st) = post_stage.as_mut() {
+                    if mode == Stop::Abort {
+                        st.clear_pending_output();
+                    }
+                    let _ = st.session_notifier().notify();
+                }
                 if let Some(active) = stream.as_ref() {
                     active.stop(mode);
                 }
@@ -2061,6 +2307,7 @@ impl CaptureManagerBackend for PlatformManager {
             PlatformExecutionEngine::SoftwareMix {
                 multi,
                 streams,
+                subscriptions,
                 wait_deadlines,
                 ..
             } => {
@@ -2070,8 +2317,12 @@ impl CaptureManagerBackend for PlatformManager {
                 for d in wait_deadlines.iter_mut() {
                     *d = None;
                 }
+                let _ = multi.session_notifier().notify();
                 for stream in streams.iter().flatten() {
                     stream.stop(mode);
+                }
+                if mode == Stop::Abort {
+                    subscriptions.clear();
                 }
             }
         }
@@ -2112,7 +2363,7 @@ impl CaptureManagerBackend for PlatformManager {
         let cleanup_done = self
             .pending_cleanup
             .as_ref()
-            .is_none_or(StartupCleanup::is_complete);
+            .is_none_or(WorkerLifecycle::is_complete);
         engine_done && cleanup_done
     }
 }
@@ -2427,7 +2678,7 @@ mod tests {
             vec![gain_stream],
             budget.clone(),
         )?);
-        assert!(gain_mgr.is_software_mix());
+        assert!(!gain_mgr.is_software_mix());
         drop(gain_mgr);
 
         let i16_16k = Format::new(
@@ -2449,7 +2700,7 @@ mod tests {
                 channel_mask: Some(0x3),
             },
             1,
-            make_tone_packets_f32_stereo(48_000, 1000.0, 1000.0, 4, 480),
+            make_tone_packets_f32_stereo(48_000, 1000.0, 1000.0, 64, 480),
             budget.clone(),
         )?;
         let mut conv_mgr = CaptureManager::from_backend(PlatformManager::from_synthetic_streams(
@@ -2458,13 +2709,26 @@ mod tests {
             vec![conv_stream],
             budget.clone(),
         )?);
-        assert!(conv_mgr.is_software_mix());
+        assert!(!conv_mgr.is_software_mix());
         assert_eq!(conv_mgr.output_format().unwrap().rate(), 16_000);
         let mut i16_dst = [0u8; 160 * 2];
         let conv_res = conv_mgr
             .read_into(&mut i16_dst, 160, Duration::from_millis(40))
             .unwrap();
-        assert_eq!(conv_res.frames, 160);
+        assert!(conv_res.frames == 150 || conv_res.frames == 160);
+        let conv_res_steady = conv_mgr
+            .read_into(&mut i16_dst, 160, Duration::from_millis(40))
+            .unwrap();
+        assert_eq!(conv_res_steady.frames, 160);
+        let pt_conv_allocs = allocation_counter::measure(|| {
+            for _ in 0..32 {
+                let r = conv_mgr
+                    .read_into(&mut i16_dst, 160, Duration::from_millis(40))
+                    .unwrap();
+                assert_eq!(r.frames, 160);
+            }
+        });
+        assert_eq!(pt_conv_allocs.count_total, 0);
         drop(conv_mgr);
 
         let follow_out = CaptureTarget::default_output(DefaultDeviceMode::Follow);
@@ -2633,6 +2897,71 @@ mod tests {
             .unwrap();
         assert_eq!(can_res.frames, 0);
         assert_eq!(can_res.reason, PartialReason::Cancelled);
+
+        // Quiet-peer (`[Silent Source + Active Source]`) delivers the first active block with `0`
+        // `20 ms` silent-peer alignment stall (`Starting` discipline) + `< 25 ms` `wait_cleanup`.
+        let quiet_budget = StorageBudget::new(8, 16 * 1024 * 1024).unwrap();
+        let silent_t = CaptureTarget::input_device("quiet-mic").unwrap();
+        let active_t = CaptureTarget::device("active-sys").unwrap();
+        let fmt_q = Arc::new(
+            Format::new(
+                SampleType::F32,
+                ByteOrder::Little,
+                48_000,
+                2,
+                Layout::Known(Arc::from([Channel::FrontLeft, Channel::FrontRight])),
+            )
+            .unwrap(),
+        );
+        let silent_s = PlatformStream::from_synthetic_packets(
+            NativeFormat {
+                target: silent_t.clone(),
+                native_mix_known: true,
+                endpoint: "quiet-mic".into(),
+                pcm: fmt_q.clone(),
+                buffer_frames: 4800,
+                channel_mask: Some(0x3),
+            },
+            2,
+            Vec::new(),
+            quiet_budget.clone(),
+        )?;
+        let active_s = PlatformStream::from_synthetic_packets(
+            NativeFormat {
+                target: active_t.clone(),
+                native_mix_known: true,
+                endpoint: "active-sys".into(),
+                pcm: fmt_q,
+                buffer_frames: 4800,
+                channel_mask: Some(0x3),
+            },
+            1,
+            make_tone_packets_f32_stereo(48_000, 1000.0, 1000.0, 8, 480),
+            quiet_budget.clone(),
+        )?;
+        let mut quiet_mgr = CaptureManager::from_backend(PlatformManager::from_synthetic_streams(
+            CaptureRequest::new(vec![silent_t, active_t]),
+            vec![silent_s, active_s],
+            quiet_budget,
+        )?);
+        let t_first = Instant::now();
+        let q_res = quiet_mgr
+            .read_into(&mut can_dst, 256, Duration::from_millis(200))
+            .unwrap();
+        let first_lat = t_first.elapsed();
+        assert_eq!(q_res.frames, 256);
+        assert!(
+            first_lat < Duration::from_millis(15),
+            "expected < 15ms first block without 20ms silent-peer stall, got {first_lat:?}"
+        );
+        let t_stop = Instant::now();
+        quiet_mgr.stop(Stop::Abort);
+        assert!(quiet_mgr.wait_cleanup(Duration::from_millis(500)));
+        assert!(
+            t_stop.elapsed() < Duration::from_millis(25),
+            "expected < 25ms event-driven wait_cleanup, got {:?}",
+            t_stop.elapsed()
+        );
         Ok(())
     }
 }

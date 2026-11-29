@@ -44,6 +44,9 @@ pub struct SpectroscopeAnalyzer {
     mono_ring: VecDeque<f32>,
     stereo_ring: VecDeque<(f32, f32)>,
     band_edges_hz: Vec<(f32, f32)>,
+    dirty_fft: bool,
+    dirty_scope: bool,
+    fft_executions: u64,
     pub smoothed_bands_db: [f32; NUM_SPECTRUM_BANDS],
     pub peak_hold_db: [f32; NUM_SPECTRUM_BANDS],
     peak_hold_age: [u16; NUM_SPECTRUM_BANDS],
@@ -86,6 +89,9 @@ impl SpectroscopeAnalyzer {
             mono_ring: VecDeque::with_capacity(FFT_SIZE * 2),
             stereo_ring: VecDeque::with_capacity(FFT_SIZE * 2),
             band_edges_hz,
+            dirty_fft: false,
+            dirty_scope: false,
+            fft_executions: 0,
             smoothed_bands_db: [DB_FLOOR; NUM_SPECTRUM_BANDS],
             peak_hold_db: [DB_FLOOR; NUM_SPECTRUM_BANDS],
             peak_hold_age: [0; NUM_SPECTRUM_BANDS],
@@ -101,10 +107,18 @@ impl SpectroscopeAnalyzer {
         let clamped = sample_rate.max(8_000);
         if self.sample_rate != clamped {
             self.sample_rate = clamped;
+            self.dirty_fft = true;
         }
     }
 
-    pub fn push_stereo_samples(&mut self, interleaved_stereo: &[f32]) {
+    #[inline]
+    pub fn fft_executions(&self) -> u64 {
+        self.fft_executions
+    }
+
+    /// Ingests interleaved stereo samples into the time-domain ring buffers and updates
+    /// true Peak/RMS meters across 100% of samples without executing an FFT.
+    pub fn ingest_samples(&mut self, interleaved_stereo: &[f32]) {
         if interleaved_stereo.len() < 2 {
             return;
         }
@@ -149,8 +163,30 @@ impl SpectroscopeAnalyzer {
         }
         self.voice_pill_history.push_back(db_to_unit(pill_db));
 
-        if self.mono_ring.len() >= FFT_SIZE {
-            self.recompute_fft_and_scope();
+        self.dirty_fft = true;
+        self.dirty_scope = true;
+    }
+
+    /// Evaluates at most **one** `2048`-point `rustfft` per UI tick when `FftSpectrum` or
+    /// `Waterfall` is active (`0` FFTs in `Oscilloscope` mode).
+    pub fn compute_spectrum_if_needed(&mut self, mode: VisMode) -> bool {
+        match mode {
+            VisMode::FftSpectrum | VisMode::Waterfall => {
+                if self.dirty_fft && self.mono_ring.len() >= FFT_SIZE {
+                    self.dirty_fft = false;
+                    self.fft_executions = self.fft_executions.saturating_add(1);
+                    self.recompute_fft();
+                    return true;
+                }
+                false
+            }
+            VisMode::Oscilloscope => {
+                if self.dirty_scope && self.stereo_ring.len() >= SCOPE_WINDOW_FRAMES * 2 {
+                    self.dirty_scope = false;
+                    self.recompute_scope();
+                }
+                false
+            }
         }
     }
 
@@ -168,7 +204,7 @@ impl SpectroscopeAnalyzer {
         }
     }
 
-    fn recompute_fft_and_scope(&mut self) {
+    fn recompute_fft(&mut self) {
         let start = self.mono_ring.len() - FFT_SIZE;
         for (idx, (&sample, &win)) in self
             .mono_ring
@@ -224,7 +260,9 @@ impl SpectroscopeAnalyzer {
             self.waterfall_rows.pop_back();
         }
         self.waterfall_rows.push_front(current_row);
+    }
 
+    fn recompute_scope(&mut self) {
         if self.stereo_ring.len() >= SCOPE_WINDOW_FRAMES * 2 {
             let search_start = self.stereo_ring.len() - SCOPE_WINDOW_FRAMES * 2;
             let mut trigger_offset = self.stereo_ring.len() - SCOPE_WINDOW_FRAMES;
@@ -351,7 +389,14 @@ mod tests {
             stereo.push(s);
             stereo.push(s);
         }
-        analyzer.push_stereo_samples(&stereo);
+        analyzer.ingest_samples(&stereo);
+        assert_eq!(
+            analyzer.fft_executions(),
+            0,
+            "ingest_samples must never execute an FFT inline"
+        );
+        assert!(analyzer.compute_spectrum_if_needed(VisMode::FftSpectrum));
+        assert_eq!(analyzer.fft_executions(), 1);
 
         let (peak_band, &peak_db) = analyzer
             .smoothed_bands_db
@@ -369,6 +414,29 @@ mod tests {
             "expected peak band near 1000 Hz, got {center_hz} Hz (band {peak_band})"
         );
         assert!(analyzer.peak_dbfs[0] > -4.0);
+        let _ = analyzer.compute_spectrum_if_needed(VisMode::Oscilloscope);
+        assert_eq!(analyzer.fft_executions(), 1);
         assert_eq!(analyzer.scope_triggered.len(), SCOPE_WINDOW_FRAMES);
+    }
+
+    #[test]
+    fn burst_ingest_runs_at_most_one_fft_per_tick_and_zero_in_oscilloscope() {
+        let mut analyzer = SpectroscopeAnalyzer::new(48_000);
+        let chunk = vec![0.25f32; 480 * 2];
+
+        // Ingest 200 chunks in Oscilloscope mode: 0 FFTs executed, Peak/RMS still tracked.
+        for _ in 0..200 {
+            analyzer.ingest_samples(&chunk);
+        }
+        assert!(!analyzer.compute_spectrum_if_needed(VisMode::Oscilloscope));
+        assert_eq!(analyzer.fft_executions(), 0);
+        assert!(analyzer.peak_dbfs[0] > -15.0);
+
+        // Switch to FftSpectrum: exactly 1 FFT runs for the entire 200-chunk backlog.
+        assert!(analyzer.compute_spectrum_if_needed(VisMode::FftSpectrum));
+        assert_eq!(analyzer.fft_executions(), 1);
+        // Calling again with no new ingested samples executes 0 additional FFTs.
+        assert!(!analyzer.compute_spectrum_if_needed(VisMode::FftSpectrum));
+        assert_eq!(analyzer.fft_executions(), 1);
     }
 }

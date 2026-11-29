@@ -2,20 +2,187 @@ use crate::{
     ordering::{Control, Failure, Item, Reader, Snapshot},
     schema::{Format, Header},
     storage::{CopyStats, OwnedBlock},
+    stream_runtime::SignalCore,
 };
 use std::sync::{
     Arc, Mutex, MutexGuard, TryLockError,
     atomic::{AtomicBool, Ordering::SeqCst},
 };
 
-#[derive(Clone, Default)]
-pub struct Cancellation(Arc<AtomicBool>);
-impl Cancellation {
-    pub fn cancel(&self) {
-        self.0.store(true, SeqCst);
+const INLINE_CANCEL_LISTENERS: usize = 4;
+
+enum CancelTarget {
+    Signal(Arc<SignalCore>),
+    Forward(Cancellation),
+}
+
+impl CancelTarget {
+    fn trigger(self) {
+        match self {
+            Self::Signal(sig) => {
+                let _ = sig.notify();
+            }
+            Self::Forward(child) => child.cancel(),
+        }
     }
+}
+
+struct CancelListeners {
+    next_id: u64,
+    inline: [Option<(u64, CancelTarget)>; INLINE_CANCEL_LISTENERS],
+    overflow: Vec<(u64, CancelTarget)>,
+}
+
+impl Default for CancelListeners {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            inline: std::array::from_fn(|_| None),
+            overflow: Vec::new(),
+        }
+    }
+}
+
+impl CancelListeners {
+    fn insert(&mut self, target: CancelTarget) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        for slot in &mut self.inline {
+            if slot.is_none() {
+                *slot = Some((id, target));
+                return id;
+            }
+        }
+        self.overflow.push((id, target));
+        id
+    }
+
+    fn remove(&mut self, id: u64) -> Option<CancelTarget> {
+        for slot in &mut self.inline {
+            if slot.as_ref().is_some_and(|(sid, _)| *sid == id) {
+                return slot.take().map(|(_, target)| target);
+            }
+        }
+        if let Some(pos) = self.overflow.iter().position(|(sid, _)| *sid == id) {
+            return Some(self.overflow.swap_remove(pos).1);
+        }
+        None
+    }
+}
+
+struct CancellationInner {
+    cancelled: AtomicBool,
+    listeners: Mutex<CancelListeners>,
+}
+
+#[derive(Clone)]
+pub struct Cancellation(Arc<CancellationInner>);
+
+impl Default for Cancellation {
+    fn default() -> Self {
+        let inner = CancellationInner {
+            cancelled: AtomicBool::new(false),
+            listeners: Mutex::new(CancelListeners::default()),
+        };
+        // Eagerly initialize the OS mutex (e.g. macOS lazy 64-byte pthread_mutex_t box)
+        // at token creation time so the first slow-path park during steady-state reads
+        // never performs a heap allocation.
+        drop(inner.listeners.lock());
+        Self(Arc::new(inner))
+    }
+}
+
+impl std::fmt::Debug for Cancellation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cancellation")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+/// RAII registration guard detaching a single waiter or child cancellation token on drop
+/// without disturbing other concurrent waiters sharing clones of the same `Cancellation`.
+pub struct CancelWakeGuard<'a> {
+    cancel: &'a Cancellation,
+    id: u64,
+}
+
+impl Drop for CancelWakeGuard<'_> {
+    fn drop(&mut self) {
+        let removed = self
+            .cancel
+            .0
+            .listeners
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(self.id);
+        drop(removed);
+    }
+}
+
+impl Cancellation {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.cancelled.store(true, SeqCst);
+        let (inline, overflow) = {
+            let mut guard = self.0.listeners.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                std::mem::take(&mut guard.inline),
+                std::mem::take(&mut guard.overflow),
+            )
+        };
+        for (_, target) in inline.into_iter().flatten() {
+            target.trigger();
+        }
+        for (_, target) in overflow {
+            target.trigger();
+        }
+    }
+
+    #[inline]
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(SeqCst)
+        self.0.cancelled.load(SeqCst)
+    }
+
+    pub(crate) fn attach_wake_signal(
+        &self,
+        signal: &Arc<SignalCore>,
+    ) -> Option<CancelWakeGuard<'_>> {
+        self.attach_target(CancelTarget::Signal(Arc::clone(signal)))
+    }
+
+    /// Forward cancellation of `self` to a distinct `child` token while the returned guard lives.
+    /// If `self` is already cancelled, `child.cancel()` is invoked immediately and `None` is returned.
+    pub fn forward_to(&self, child: &Cancellation) -> Option<CancelWakeGuard<'_>> {
+        assert!(
+            !Arc::ptr_eq(&self.0, &child.0),
+            "cannot forward a Cancellation token to itself"
+        );
+        if self.is_cancelled() {
+            child.cancel();
+            return None;
+        }
+        let guard = self.attach_target(CancelTarget::Forward(child.clone()));
+        if guard.is_none() && self.is_cancelled() {
+            child.cancel();
+        }
+        guard
+    }
+
+    fn attach_target(&self, target: CancelTarget) -> Option<CancelWakeGuard<'_>> {
+        if self.is_cancelled() {
+            return None;
+        }
+        let mut guard = self.0.listeners.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_cancelled() {
+            return None;
+        }
+        let id = guard.insert(target);
+        drop(guard);
+        Some(CancelWakeGuard { cancel: self, id })
     }
 }
 

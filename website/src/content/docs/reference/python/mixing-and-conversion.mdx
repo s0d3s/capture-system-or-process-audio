@@ -11,11 +11,11 @@ Configuration value objects for `CspaMixer` drift/silence control, `OutputConver
 
 ### `MixerConfig`
 
-Configuration for `CspaMixer` (`20 ms` alignment grid, `silence_on_idle`, `clamp_f32`, `64`-frame crossfade drift thresholds, `on_input_failure`).
+Configuration for `CspaMixer` and `OutputStage` (`20 ms` alignment grid, `silence_on_idle`, `idle_grace_ns` `30 ms` media-horizon grace, `clamp_f32`, `64`-frame crossfade drift thresholds, `on_input_failure`).
 
 {/* cspa-snippet: ignore */}
 ```python
-class MixerConfig(alignment_window_ms: SupportsIndex=20, max_input_buffer_ms: SupportsIndex=100, max_input_slots: SupportsIndex=8, output_queue_slots: SupportsIndex=8, clamp_f32: bool=False, drift_threshold_ms: SupportsIndex=5, drift_hysteresis_ms: SupportsIndex=2, drift_hold_ms: SupportsIndex=500, drift_crossfade_frames: SupportsIndex=64, silence_on_idle: bool=False, on_input_failure: OnInputFailure | str=...) -> MixerConfig
+class MixerConfig(alignment_window_ms: SupportsIndex=20, max_input_buffer_ms: SupportsIndex=100, max_input_slots: SupportsIndex=8, output_queue_slots: SupportsIndex=8, clamp_f32: bool=False, drift_threshold_ms: SupportsIndex=5, drift_hysteresis_ms: SupportsIndex=2, drift_hold_ms: SupportsIndex=500, drift_crossfade_frames: SupportsIndex=64, silence_on_idle: bool=False, idle_grace_ns: SupportsIndex=30000000, on_input_failure: OnInputFailure | str=...) -> MixerConfig
 ```
 
 | Property | Type |
@@ -26,6 +26,7 @@ class MixerConfig(alignment_window_ms: SupportsIndex=20, max_input_buffer_ms: Su
 | `drift_hold_ms` | `int` |
 | `drift_hysteresis_ms` | `int` |
 | `drift_threshold_ms` | `int` |
+| `idle_grace_ns` | `int` |
 | `max_input_buffer_ms` | `int` |
 | `max_input_slots` | `int` |
 | `on_input_failure` | `OnInputFailure` |

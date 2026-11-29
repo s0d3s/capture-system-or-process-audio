@@ -5,8 +5,8 @@ use crate::{
     core::{
         converter::FrameReblocker,
         manager::{
-            BoundaryKind, InputStatusHandle, ManagerError, MultiInputManager, SessionBoundary,
-            StorageBudget, default_block_frames_for_rate,
+            BoundaryKind, InputStatusHandle, ManagerError, MultiInputManager, PassThroughStage,
+            SessionBoundary, StorageBudget, default_block_frames_for_rate,
         },
         ordering::{self, Failure, Overflow, Stop},
         planner::{CapturePlanReport, CaptureRequest},
@@ -17,6 +17,7 @@ use crate::{
             Format, Layout, MembershipDescriptor, MixedBlockMetadata, OnFormatChange, OnRootExit,
             ParticipationState, ProcessIdentity, ProcessScope, SampleType, Stamp, TargetKind,
         },
+        stream_runtime::{CallerWait, SessionNotifier, SessionSubscription},
         traits::{
             AudioStreamBackend, CapabilityError, CaptureManagerBackend, DefaultEndpointObserver,
             TimingRequirement, TopologyControllerBackend,
@@ -45,7 +46,7 @@ use std::{
         Arc, Mutex, TryLockError,
         atomic::{AtomicBool, Ordering::SeqCst},
     },
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
     time::{Duration, Instant},
 };
 
@@ -114,7 +115,9 @@ struct SoftwareMixInput {
     target_idx: usize,
     backend: BackendId,
     stream: PlatformStream,
+    subscription: Option<SessionSubscription>,
     last_active: Option<Instant>,
+    sub_ready_since_ns: Option<u64>,
     sub_reblocker: Option<FrameReblocker>,
     last_stamp: Option<Stamp>,
     eof: bool,
@@ -126,7 +129,9 @@ impl SoftwareMixInput {
             target_idx,
             backend,
             stream,
-            last_active: Some(Instant::now()),
+            subscription: None,
+            last_active: None,
+            sub_ready_since_ns: None,
             sub_reblocker: None,
             last_stamp: None,
             eof: false,
@@ -144,7 +149,9 @@ impl SoftwareMixInput {
             target_idx,
             backend,
             stream,
-            last_active: Some(Instant::now()),
+            subscription: None,
+            last_active: None,
+            sub_ready_since_ns: None,
             sub_reblocker: Some(reblocker),
             last_stamp: None,
             eof: false,
@@ -159,16 +166,18 @@ struct PaSubWatch {
 }
 
 impl PaSubWatch {
-    fn spawn(paths: &LinuxClientPaths) -> Self {
+    fn spawn(paths: &LinuxClientPaths, notifier: Arc<SessionNotifier>) -> Self {
         let dirty = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
-        let join = spawn_pulse_new_sink_input_watcher(paths, dirty.clone(), stop.clone());
+        let join =
+            spawn_pulse_new_sink_input_watcher(paths, dirty.clone(), Some(notifier), stop.clone());
         Self { dirty, stop, join }
     }
 
     fn stop_and_join(&mut self) {
         self.stop.store(true, SeqCst);
         if let Some(join) = self.join.take() {
+            join.thread().unpark();
             let _ = join.join();
         }
     }
@@ -184,6 +193,7 @@ impl Drop for PaSubWatch {
 enum PlatformExecutionEngine {
     PassThrough {
         stream: Option<PlatformStream>,
+        post_stage: Option<Box<PassThroughStage>>,
         topology: Option<PlatformTopologyController>,
     },
     SoftwareMix {
@@ -194,19 +204,45 @@ enum PlatformExecutionEngine {
         opened_sink_inputs: BTreeSet<(usize, u32)>,
         pa_sub_watch: Option<PaSubWatch>,
         last_sink_input_scan: Instant,
-        started_at: Instant,
         in_bytes_scratch: Vec<u8>,
         pulse_sub_f32: Vec<f32>,
         pulse_sum_f32: Vec<f32>,
         pulse_sum_bytes: Vec<u8>,
-        drained_blocks: u64,
     },
+}
+
+fn build_passthrough_stage(
+    request: &CaptureRequest,
+    stream: &PlatformStream,
+    budget: &StorageBudget,
+) -> Result<Option<Box<PassThroughStage>>, CapabilityError> {
+    if !request.needs_post_output_stage() {
+        return Ok(None);
+    }
+    let mut stage = PassThroughStage::new(
+        request,
+        stream.format().clone(),
+        MAX_FRAMES_PER_SLOT,
+        budget,
+    )
+    .map_err(CapabilityError::from)?;
+    stage
+        .bind_stream_ready(stream.ready_signal())
+        .map_err(CapabilityError::from)?;
+    Ok(Some(Box::new(stage)))
+}
+
+fn subscribe_linux_inputs(multi: &MultiInputManager, inputs: &mut [SoftwareMixInput]) {
+    let notifier = multi.session_notifier();
+    for inp in inputs {
+        inp.subscription = None;
+        inp.subscription = notifier.subscribe(inp.stream.ready_signal()).ok();
+    }
 }
 
 fn build_software_mix_multi(
     request: CaptureRequest,
     per_input_formats: Vec<(BackendId, Arc<Format>)>,
-    target_active: &[bool],
     shared_budget: StorageBudget,
 ) -> Result<(usize, Box<MultiInputManager>), CapabilityError> {
     let max_rate = per_input_formats
@@ -223,15 +259,6 @@ fn build_software_mix_multi(
         shared_budget,
     )
     .map_err(CapabilityError::from)?;
-
-    for (t_idx, &is_act) in target_active.iter().enumerate() {
-        let st = if is_act {
-            ParticipationState::Active
-        } else {
-            ParticipationState::Idle
-        };
-        let _ = multi.set_input_state(t_idx, st);
-    }
     Ok((block_frames, Box::new(multi)))
 }
 
@@ -259,6 +286,7 @@ pub struct PlatformManager {
     session_counter: u64,
     segment_counter: u64,
     stopped: bool,
+    aborted: bool,
     terminal_error: Option<ManagerError>,
     read_lock: Mutex<()>,
 }
@@ -343,7 +371,7 @@ impl PlatformManager {
         let engine = match plan.combine_resolution {
             CombineResolution::PassThrough(b) => {
                 let target = &final_request.targets()[0];
-                match (b, target.kind()) {
+                let (pt_stream, pt_topo) = match (b, target.kind()) {
                     (BackendId::PipeWire, TargetKind::Device | TargetKind::DefaultOutput) => {
                         let dev = clean_target_device_id(target)
                             .or_else(|| query_linux_default_sink_now(BackendId::PipeWire, &paths));
@@ -356,10 +384,7 @@ impl PlatformManager {
                             &budget,
                             observed,
                         )?;
-                        PlatformExecutionEngine::PassThrough {
-                            stream: Some(PlatformStream::PipeWire(stream)),
-                            topology: None,
-                        }
+                        (PlatformStream::PipeWire(stream), None)
                     }
                     (BackendId::PipeWire, TargetKind::InputDevice | TargetKind::DefaultInput) => {
                         let src = clean_target_device_id(target);
@@ -372,10 +397,7 @@ impl PlatformManager {
                             &budget,
                             observed,
                         )?;
-                        PlatformExecutionEngine::PassThrough {
-                            stream: Some(PlatformStream::PipeWire(stream)),
-                            topology: None,
-                        }
+                        (PlatformStream::PipeWire(stream), None)
                     }
                     (BackendId::PipeWire, TargetKind::Process | TargetKind::Application) => {
                         let topo = start_pipewire_topology_controller(
@@ -398,10 +420,8 @@ impl PlatformManager {
                                 return Err(err);
                             }
                         };
-                        PlatformExecutionEngine::PassThrough {
-                            stream: Some(PlatformStream::PipeWire(stream)),
-                            topology: Some(topo),
-                        }
+                        topo.set_exit_callback(stream.target_exit_drain_callback());
+                        (PlatformStream::PipeWire(stream), Some(topo))
                     }
                     (BackendId::PulseAudio, TargetKind::Device | TargetKind::DefaultOutput) => {
                         let dev = clean_target_device_id(target);
@@ -414,10 +434,7 @@ impl PlatformManager {
                             &budget,
                             observed,
                         )?;
-                        PlatformExecutionEngine::PassThrough {
-                            stream: Some(PlatformStream::Pulse(stream)),
-                            topology: None,
-                        }
+                        (PlatformStream::Pulse(stream), None)
                     }
                     (BackendId::PulseAudio, TargetKind::InputDevice | TargetKind::DefaultInput) => {
                         let src = clean_target_device_id(target);
@@ -430,12 +447,26 @@ impl PlatformManager {
                             &budget,
                             observed,
                         )?;
-                        PlatformExecutionEngine::PassThrough {
-                            stream: Some(PlatformStream::Pulse(stream)),
-                            topology: None,
-                        }
+                        (PlatformStream::Pulse(stream), None)
                     }
                     _ => return Err(CapabilityError::NotImplemented),
+                };
+                let post_stage = match build_passthrough_stage(&final_request, &pt_stream, &budget)
+                {
+                    Ok(st) => st,
+                    Err(err) => {
+                        if let Some(topo) = pt_topo {
+                            topo.shutdown();
+                        }
+                        pt_stream.stop(Stop::Abort);
+                        let _ = pt_stream.wait_cleanup(cleanup_timeout);
+                        return Err(err);
+                    }
+                };
+                PlatformExecutionEngine::PassThrough {
+                    stream: Some(pt_stream),
+                    post_stage,
+                    topology: pt_topo,
                 }
             }
             CombineResolution::SharedNativeGraphMix(BackendId::PipeWire) => {
@@ -453,16 +484,32 @@ impl PlatformManager {
                     &budget,
                     observed,
                 ) {
-                    Ok(s) => s,
+                    Ok(s) => {
+                        topo.set_exit_callback(s.target_exit_drain_callback());
+                        PlatformStream::PipeWire(s)
+                    }
                     Err(err) => {
                         topo.shutdown();
                         return Err(err);
                     }
                 };
+                let post_stage = match build_passthrough_stage(&final_request, &stream, &budget) {
+                    Ok(st) => st,
+                    Err(err) => {
+                        topo.shutdown();
+                        stream.stop(Stop::Abort);
+                        let _ = stream.wait_cleanup(cleanup_timeout);
+                        return Err(err);
+                    }
+                };
                 PlatformExecutionEngine::PassThrough {
-                    stream: Some(PlatformStream::PipeWire(stream)),
+                    stream: Some(stream),
+                    post_stage,
                     topology: Some(topo),
                 }
+            }
+            CombineResolution::SharedNativeGraphMix(_) => {
+                return Err(CapabilityError::NotImplemented);
             }
             CombineResolution::CspaMixer => {
                 let mut inputs: Vec<SoftwareMixInput> = Vec::new();
@@ -470,7 +517,6 @@ impl PlatformManager {
                 let mut opened_sink_inputs: BTreeSet<(usize, u32)> = BTreeSet::new();
                 let mut per_input_formats: Vec<(BackendId, Arc<Format>)> =
                     Vec::with_capacity(final_request.targets().len());
-                let mut target_initially_active = vec![false; final_request.targets().len()];
 
                 let need_pa_proc_scan =
                     final_request.targets().iter().enumerate().any(|(idx, t)| {
@@ -506,7 +552,6 @@ impl PlatformManager {
                                     observed,
                                 )?;
                                 per_input_formats.push((t_backend, stream.format().clone()));
-                                target_initially_active[t_idx] = true;
                                 inputs.push(SoftwareMixInput::new_direct(
                                     t_idx,
                                     t_backend,
@@ -528,7 +573,6 @@ impl PlatformManager {
                                     observed,
                                 )?;
                                 per_input_formats.push((t_backend, stream.format().clone()));
-                                target_initially_active[t_idx] = true;
                                 inputs.push(SoftwareMixInput::new_direct(
                                     t_idx,
                                     t_backend,
@@ -559,8 +603,8 @@ impl PlatformManager {
                                         return Err(err);
                                     }
                                 };
+                                single_topo.set_exit_callback(stream.target_exit_drain_callback());
                                 per_input_formats.push((t_backend, stream.format().clone()));
-                                target_initially_active[t_idx] = true;
                                 sub_topologies.push((t_idx, single_topo));
                                 inputs.push(SoftwareMixInput::new_direct(
                                     t_idx,
@@ -583,7 +627,6 @@ impl PlatformManager {
                                     observed,
                                 )?;
                                 per_input_formats.push((t_backend, stream.format().clone()));
-                                target_initially_active[t_idx] = true;
                                 inputs.push(SoftwareMixInput::new_direct(
                                     t_idx,
                                     t_backend,
@@ -605,7 +648,6 @@ impl PlatformManager {
                                     observed,
                                 )?;
                                 per_input_formats.push((t_backend, stream.format().clone()));
-                                target_initially_active[t_idx] = true;
                                 inputs.push(SoftwareMixInput::new_direct(
                                     t_idx,
                                     t_backend,
@@ -623,7 +665,6 @@ impl PlatformManager {
                                     generation: target.process_start_time().unwrap_or(0),
                                 };
                                 let exact_only = target.scope() == ProcessScope::Exact;
-                                let mut matched_any = false;
                                 for si in &sink_inputs {
                                     if let Some(si_pid) = si.pid
                                         && pid_belongs_to_target(
@@ -645,10 +686,8 @@ impl PlatformManager {
                                             t_backend,
                                             PlatformStream::Pulse(stream),
                                         )?);
-                                        matched_any = true;
                                     }
                                 }
-                                target_initially_active[t_idx] = matched_any;
                                 per_input_formats.push((t_backend, fallback_pcm.clone()));
                             }
                             _ => return Err(CapabilityError::InvalidBackend),
@@ -671,7 +710,6 @@ impl PlatformManager {
                 let (block_frames, multi) = match build_software_mix_multi(
                     final_request.clone(),
                     per_input_formats,
-                    &target_initially_active,
                     budget.clone(),
                 ) {
                     Ok(pair) => pair,
@@ -687,10 +725,7 @@ impl PlatformManager {
                     }
                 };
 
-                let ready_now = Instant::now();
-                for inp in &mut inputs {
-                    inp.last_active = Some(ready_now);
-                }
+                subscribe_linux_inputs(&multi, &mut inputs);
 
                 let max_in_stride = inputs
                     .iter()
@@ -698,7 +733,8 @@ impl PlatformManager {
                     .max()
                     .unwrap_or(8)
                     .max(8);
-                let pa_sub_watch = need_pa_proc_scan.then(|| PaSubWatch::spawn(&paths));
+                let pa_sub_watch = need_pa_proc_scan
+                    .then(|| PaSubWatch::spawn(&paths, multi.session_notifier().clone()));
 
                 PlatformExecutionEngine::SoftwareMix {
                     block_frames,
@@ -708,15 +744,12 @@ impl PlatformManager {
                     opened_sink_inputs,
                     pa_sub_watch,
                     last_sink_input_scan: Instant::now(),
-                    started_at: Instant::now(),
                     in_bytes_scratch: vec![0u8; MAX_FRAMES_PER_SLOT * max_in_stride],
                     pulse_sub_f32: vec![0.0_f32; MAX_FRAMES_PER_SLOT * 2],
                     pulse_sum_f32: vec![0.0_f32; MAX_FRAMES_PER_SLOT * 2],
                     pulse_sum_bytes: vec![0u8; MAX_FRAMES_PER_SLOT * 8],
-                    drained_blocks: 0,
                 }
             }
-            _ => return Err(CapabilityError::NotImplemented),
         };
 
         let final_plan =
@@ -749,6 +782,7 @@ impl PlatformManager {
             session_counter: 1,
             segment_counter: 1,
             stopped: false,
+            aborted: false,
             terminal_error: None,
             read_lock: Mutex::new(()),
         })
@@ -795,12 +829,23 @@ impl PlatformManager {
             resolve_linux_plan_with_readiness(&request, TimingRequirement::Raw, Ok(()), Ok(()))?;
         let cleanup_timeout = Duration::from_nanos(request.budgets().cleanup_timeout_ns);
         let route_guard = RouteRollbackGuard::new(request.allow_reroute());
-        let engine = if matches!(plan.combine_resolution, CombineResolution::PassThrough(_))
-            && streams.len() == 1
+        let engine = if matches!(
+            plan.combine_resolution,
+            CombineResolution::PassThrough(_) | CombineResolution::SharedNativeGraphMix(_)
+        ) && streams.len() == 1
         {
             let (_b, st) = streams.into_iter().next().unwrap();
+            let post_stage = match build_passthrough_stage(&request, &st, &shared_budget) {
+                Ok(ps) => ps,
+                Err(err) => {
+                    st.stop(Stop::Abort);
+                    let _ = st.wait_cleanup(cleanup_timeout);
+                    return Err(err);
+                }
+            };
             PlatformExecutionEngine::PassThrough {
                 stream: Some(st),
+                post_stage,
                 topology: None,
             }
         } else {
@@ -808,14 +853,13 @@ impl PlatformManager {
                 .iter()
                 .map(|(b, s)| (*b, s.format().clone()))
                 .collect();
-            let active = vec![true; streams.len()];
             let max_in_stride = streams
                 .iter()
                 .map(|(_, s)| s.format().bytes_per_frame())
                 .max()
                 .unwrap_or(8)
                 .max(8);
-            let inputs: Vec<SoftwareMixInput> = streams
+            let mut inputs: Vec<SoftwareMixInput> = streams
                 .into_iter()
                 .enumerate()
                 .map(|(idx, (b, s))| SoftwareMixInput::new_direct(idx, b, s))
@@ -823,7 +867,6 @@ impl PlatformManager {
             let (block_frames, multi) = match build_software_mix_multi(
                 request.clone(),
                 per_input_formats,
-                &active,
                 shared_budget.clone(),
             ) {
                 Ok(pair) => pair,
@@ -835,6 +878,7 @@ impl PlatformManager {
                     return Err(err);
                 }
             };
+            subscribe_linux_inputs(&multi, &mut inputs);
             PlatformExecutionEngine::SoftwareMix {
                 block_frames,
                 multi,
@@ -843,12 +887,10 @@ impl PlatformManager {
                 opened_sink_inputs: BTreeSet::new(),
                 pa_sub_watch: None,
                 last_sink_input_scan: Instant::now(),
-                started_at: Instant::now(),
                 in_bytes_scratch: vec![0u8; MAX_FRAMES_PER_SLOT * max_in_stride],
                 pulse_sub_f32: vec![0.0_f32; MAX_FRAMES_PER_SLOT * 2],
                 pulse_sum_f32: vec![0.0_f32; MAX_FRAMES_PER_SLOT * 2],
                 pulse_sum_bytes: vec![0u8; MAX_FRAMES_PER_SLOT * 8],
-                drained_blocks: 0,
             }
         };
         Ok(Self {
@@ -873,6 +915,7 @@ impl PlatformManager {
             session_counter: 1,
             segment_counter: 1,
             stopped: false,
+            aborted: false,
             terminal_error: None,
             read_lock: Mutex::new(()),
         })
@@ -888,7 +931,9 @@ impl PlatformManager {
             return Err(CapabilityError::Stopped);
         }
         match &mut self.engine {
-            PlatformExecutionEngine::PassThrough { stream, .. } => {
+            PlatformExecutionEngine::PassThrough {
+                stream, post_stage, ..
+            } => {
                 let target = self
                     .request
                     .targets()
@@ -898,6 +943,9 @@ impl PlatformManager {
                     || target.default_device_mode() != DefaultDeviceMode::Follow
                 {
                     return Err(CapabilityError::InvalidTarget);
+                }
+                if let Some(st) = post_stage.as_mut() {
+                    st.detach_stream();
                 }
                 let old_pcm = stream.as_ref().map(|s| s.format().clone());
                 if let Some(old) = stream.take() {
@@ -914,7 +962,19 @@ impl PlatformManager {
                     self.terminal_error = Some(ManagerError::Unsupported);
                     return Err(CapabilityError::FormatChangeRejected);
                 }
-                let next_fmt = next_stream.format().clone();
+                if let Some(st) = post_stage.as_mut()
+                    && let Err(err) = st
+                        .reset_for_stream(next_stream.format().clone(), next_stream.ready_signal())
+                {
+                    next_stream.stop(Stop::Abort);
+                    let _ = next_stream.wait_cleanup(self.cleanup_timeout);
+                    self.terminal_error = Some(err);
+                    return Err(CapabilityError::from(err));
+                }
+                let next_fmt = post_stage.as_ref().map_or_else(
+                    || next_stream.format().clone(),
+                    |st| st.output_format().clone(),
+                );
                 *stream = Some(next_stream);
                 self.session_counter = self.session_counter.saturating_add(1);
                 self.segment_counter = self.segment_counter.saturating_add(1);
@@ -969,13 +1029,14 @@ impl PlatformManager {
                     in_bytes_scratch.resize(MAX_FRAMES_PER_SLOT * stride, 0);
                 }
                 if let Some(inp) = inputs.iter_mut().find(|inp| inp.target_idx == idx) {
+                    inp.subscription = None;
                     inp.stream.stop(Stop::Drain);
                     let _ = inp.stream.wait_cleanup(self.cleanup_timeout);
                     inp.stream = next_stream;
-                    inp.last_active = Some(Instant::now());
+                    inp.last_active = None;
                     inp.eof = false;
                 }
-                let _ = multi.set_input_state(idx, ParticipationState::Active);
+                let _ = multi.set_input_state(idx, ParticipationState::Starting);
                 let fallback_fmt = multi.working_format().clone();
                 let per_input: Vec<(BackendId, Arc<Format>)> = (0..self.request.targets().len())
                     .map(|t_idx| {
@@ -994,15 +1055,12 @@ impl PlatformManager {
                 ) {
                     Ok(_) => {}
                     Err(ManagerError::WorkingFormatChanged) => {
-                        let active: Vec<bool> = (0..self.request.targets().len())
-                            .map(|t_idx| {
-                                inputs.iter().any(|inp| inp.target_idx == t_idx && !inp.eof)
-                            })
-                            .collect();
+                        for inp in inputs.iter_mut() {
+                            inp.subscription = None;
+                        }
                         let (new_bf, new_multi) = build_software_mix_multi(
                             self.request.clone(),
                             per_input,
-                            &active,
                             self.budget.clone(),
                         )?;
                         *block_frames = new_bf;
@@ -1013,6 +1071,7 @@ impl PlatformManager {
                         return Err(CapabilityError::from(err));
                     }
                 }
+                subscribe_linux_inputs(multi, inputs);
                 self.segment_counter = self.segment_counter.saturating_add(1);
                 Ok(true)
             }
@@ -1094,7 +1153,7 @@ impl PlatformManager {
             && new_targets
                 .iter()
                 .all(|t| matches!(t.kind(), TargetKind::Process | TargetKind::Application))
-            && self.request.output_converter().is_none()
+            && (self.request.targets()[0].gain() - new_targets[0].gain()).abs() <= 1e-6
         {
             topo.update_targets(new_targets.clone())?;
             self.request = self.request.clone().with_targets(new_targets);
@@ -1271,6 +1330,7 @@ impl PlatformManager {
                                     return Err(err);
                                 }
                             };
+                            single_topo.set_exit_callback(stream.target_exit_drain_callback());
                             let fmt = stream.format().clone();
                             new_slot_active[new_idx] = true;
                             newly_opened_topos.push((new_idx, single_topo));
@@ -1398,15 +1458,20 @@ impl PlatformManager {
                         return Err(CapabilityError::FormatChangeRejected);
                     }
                     let rebuilt_req = self.request.clone().with_targets(new_targets.clone());
+                    for inp in inputs.iter_mut() {
+                        inp.subscription = None;
+                    }
                     match build_software_mix_multi(
                         rebuilt_req,
                         new_per_input_formats,
-                        &new_slot_active,
                         self.budget.clone(),
                     ) {
                         Ok((new_bf, new_multi)) => {
                             *block_frames = new_bf;
                             *multi = new_multi;
+                            if let Some(mut watch) = pa_sub_watch.take() {
+                                watch.stop_and_join();
+                            }
                             self.session_counter = self.session_counter.saturating_add(1);
                             format_promoted = true;
                             planned_old_slot
@@ -1448,15 +1513,13 @@ impl PlatformManager {
                     inp.target_idx = new_idx;
                     next_inputs.push(inp);
                 } else {
+                    inp.subscription = None;
                     inp.stream.stop(Stop::Drain);
                     let _ = inp.stream.wait_cleanup(self.cleanup_timeout);
                 }
             }
-            let ready_now = Instant::now();
-            for inp in &mut newly_opened_inputs {
-                inp.last_active = Some(ready_now);
-            }
             next_inputs.extend(newly_opened_inputs);
+            subscribe_linux_inputs(multi, &mut next_inputs);
             let max_in_stride = next_inputs
                 .iter()
                 .map(|inp| inp.stream.format().bytes_per_frame())
@@ -1470,7 +1533,10 @@ impl PlatformManager {
 
             if any_new_pa_proc {
                 if pa_sub_watch.is_none() {
-                    *pa_sub_watch = Some(PaSubWatch::spawn(&self.paths));
+                    *pa_sub_watch = Some(PaSubWatch::spawn(
+                        &self.paths,
+                        multi.session_notifier().clone(),
+                    ));
                 }
             } else if let Some(mut watch) = pa_sub_watch.take() {
                 watch.stop_and_join();
@@ -1496,14 +1562,7 @@ impl PlatformManager {
             next_sink_inputs.extend(newly_opened_si);
             *opened_sink_inputs = next_sink_inputs;
 
-            for (new_idx, &is_act) in new_slot_active.iter().enumerate() {
-                let st = if is_act {
-                    ParticipationState::Active
-                } else {
-                    ParticipationState::Idle
-                };
-                let _ = multi.set_input_state(new_idx, st);
-            }
+            let _ = &new_slot_active;
 
             let next_out_fmt = multi.output_format().clone();
             let next_req = self.request.clone().with_targets(new_targets);
@@ -1547,19 +1606,20 @@ impl PlatformManager {
         self.session_counter = self.session_counter.saturating_add(1);
         self.segment_counter = self.segment_counter.saturating_add(1);
         if let PlatformExecutionEngine::PassThrough {
-            stream: Some(st), ..
+            stream: Some(st),
+            post_stage,
+            ..
         } = &self.engine
         {
+            let b_fmt = post_stage
+                .as_ref()
+                .map_or_else(|| st.format().clone(), |ps| ps.output_format().clone());
             self.pending_boundary = Some(SessionBoundary {
                 session: self.session_counter,
                 segment: self.segment_counter,
                 kind: BoundaryKind::ConfigurationChanged,
-                format: st.format().clone(),
-                device_id: self
-                    .request
-                    .targets()
-                    .first()
-                    .and_then(|t| t.device_id().cloned()),
+                format: b_fmt,
+                device_id: None,
                 identity: self
                     .request
                     .targets()
@@ -1598,11 +1658,16 @@ impl PlatformManager {
         };
 
         match &mut self.engine {
-            PlatformExecutionEngine::PassThrough { stream, .. } => {
+            PlatformExecutionEngine::PassThrough {
+                stream, post_stage, ..
+            } => {
                 if self.request.targets().len() != 1
                     || self.request.targets()[0].kind() != expected_kind
                 {
                     return Err(CapabilityError::InvalidTarget);
+                }
+                if let Some(st) = post_stage.as_mut() {
+                    st.detach_stream();
                 }
                 let t_backend = self.plan.target_plans[0].resolved_backend;
                 let old_pcm = stream.as_ref().map(|s| s.format().clone());
@@ -1666,7 +1731,20 @@ impl PlatformManager {
                     return Err(CapabilityError::FormatChangeRejected);
                 }
 
-                let next_fmt = next_stream.format().clone();
+                if let Some(st) = post_stage.as_mut()
+                    && let Err(err) = st
+                        .reset_for_stream(next_stream.format().clone(), next_stream.ready_signal())
+                {
+                    next_stream.stop(Stop::Abort);
+                    let _ = next_stream.wait_cleanup(self.cleanup_timeout);
+                    self.terminal_error = Some(err);
+                    return Err(CapabilityError::from(err));
+                }
+
+                let next_fmt = post_stage.as_ref().map_or_else(
+                    || next_stream.format().clone(),
+                    |st| st.output_format().clone(),
+                );
                 *stream = Some(next_stream);
                 if is_input {
                     self.opened_default_source = Some(resolved_id.clone());
@@ -1703,6 +1781,7 @@ impl PlatformManager {
                         continue;
                     }
                     let old_pcm = inp.stream.format().clone();
+                    inp.subscription = None;
                     inp.stream.stop(Stop::Drain);
                     let _ = inp.stream.wait_cleanup(self.cleanup_timeout);
                     let _ticket = multi
@@ -1766,9 +1845,10 @@ impl PlatformManager {
                         in_bytes_scratch.resize(MAX_FRAMES_PER_SLOT * stride, 0);
                     }
                     inp.stream = next_stream;
-                    inp.last_active = Some(Instant::now());
+                    inp.last_active = None;
+                    inp.sub_ready_since_ns = None;
                     inp.eof = false;
-                    let _ = multi.set_input_state(inp.target_idx, ParticipationState::Active);
+                    let _ = multi.set_input_state(inp.target_idx, ParticipationState::Starting);
                     switched = true;
                 }
                 if switched {
@@ -1791,15 +1871,12 @@ impl PlatformManager {
                     ) {
                         Ok(_) => {}
                         Err(ManagerError::WorkingFormatChanged) => {
-                            let active: Vec<bool> = (0..self.request.targets().len())
-                                .map(|idx| {
-                                    inputs.iter().any(|inp| inp.target_idx == idx && !inp.eof)
-                                })
-                                .collect();
+                            for inp in inputs.iter_mut() {
+                                inp.subscription = None;
+                            }
                             let (new_bf, new_multi) = build_software_mix_multi(
                                 self.request.clone(),
                                 per_input,
-                                &active,
                                 self.budget.clone(),
                             )?;
                             *block_frames = new_bf;
@@ -1810,6 +1887,7 @@ impl PlatformManager {
                             return Err(CapabilityError::from(err));
                         }
                     }
+                    subscribe_linux_inputs(multi, inputs);
                     if is_input {
                         self.opened_default_source = Some(resolved_id);
                     } else {
@@ -1859,7 +1937,8 @@ impl PlatformManager {
     }
 
     fn poll_default_device_follow(&mut self) {
-        if self.stopped
+        if (self.default_observer.is_none() && self.default_source_observer.is_none())
+            || self.stopped
             || self.terminal_error.is_some()
             || self.pending_boundary.is_some()
             || self.last_default_check.elapsed() < Duration::from_millis(200)
@@ -1884,39 +1963,70 @@ impl PlatformManager {
         }
     }
 
-    fn drain_software_mix_inputs(&mut self, timeout: Duration, cancel: &Cancellation) -> u64 {
-        let req_ref = &self.request;
-        let plan_ref = &self.plan;
-        let paths_ref = &self.paths;
-        let policy = self.policy;
-        let timing = self.timing;
-        let PlatformExecutionEngine::SoftwareMix {
-            block_frames,
-            multi,
-            inputs,
-            opened_sink_inputs,
-            pa_sub_watch,
-            last_sink_input_scan,
-            started_at,
-            in_bytes_scratch,
-            pulse_sub_f32,
-            pulse_sum_f32,
-            pulse_sum_bytes,
-            drained_blocks,
-            ..
-        } = &mut self.engine
-        else {
-            return 0;
+    fn is_linux_root_alive(target: &CaptureTarget) -> bool {
+        let Some(root_pid) = target.pid() else {
+            return false;
         };
+        let expected_gen = target.process_start_time().unwrap_or(0);
+        inspect_process_in_proc_root(Path::new("/proc"), root_pid)
+            .is_ok_and(|(stat, _)| expected_gen == 0 || stat.starttime_ticks == expected_gen)
+    }
 
+    fn finish_eof_slot(
+        multi: &mut MultiInputManager,
+        req_ref: &CaptureRequest,
+        manager_stopped: bool,
+        t_idx: usize,
+    ) {
+        let terminal = if manager_stopped {
+            ParticipationState::Exited
+        } else if req_ref.targets().get(t_idx).is_some_and(|t| {
+            matches!(t.kind(), TargetKind::Process | TargetKind::Application)
+                && matches!(t.on_root_exit(), OnRootExit::Wait { .. })
+        }) {
+            ParticipationState::WaitingRelaunch
+        } else {
+            ParticipationState::Exited
+        };
+        let _ = multi.set_input_state(t_idx, terminal);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drain_software_mix_once(
+        req_ref: &CaptureRequest,
+        plan_ref: &CapturePlanReport,
+        paths_ref: &LinuxClientPaths,
+        policy: Overflow,
+        timing: TimingRequirement,
+        manager_stopped: bool,
+        mix_quantum: usize,
+        multi: &mut MultiInputManager,
+        inputs: &mut Vec<SoftwareMixInput>,
+        opened_sink_inputs: &mut BTreeSet<(usize, u32)>,
+        pa_sub_watch: &Option<PaSubWatch>,
+        last_sink_input_scan: &mut Instant,
+        in_bytes_scratch: &mut Vec<u8>,
+        pulse_sub_f32: &mut [f32],
+        pulse_sum_f32: &mut [f32],
+        pulse_sum_bytes: &mut [u8],
+        now_ns: u64,
+        cancel: &Cancellation,
+    ) {
+        if cancel.is_cancelled() {
+            return;
+        }
         for inp in inputs.iter() {
             inp.stream.arm();
         }
 
-        let should_scan_pa = match pa_sub_watch.as_ref() {
-            Some(watch) if watch.join.is_some() => watch.dirty.swap(false, SeqCst),
-            Some(_) => last_sink_input_scan.elapsed() >= Duration::from_millis(150),
-            None => false,
+        let should_scan_pa = if manager_stopped {
+            false
+        } else {
+            match pa_sub_watch.as_ref() {
+                Some(watch) if watch.join.is_some() => watch.dirty.swap(false, SeqCst),
+                Some(_) => last_sink_input_scan.elapsed() >= Duration::from_millis(150),
+                None => false,
+            }
         };
         if should_scan_pa {
             *last_sink_input_scan = Instant::now();
@@ -1947,14 +2057,19 @@ impl PlatformManager {
                                     multi.storage_budget(),
                                     false,
                                 )
-                                && let Ok(inp) = SoftwareMixInput::new_pulse_substream(
+                                && let Ok(mut inp) = SoftwareMixInput::new_pulse_substream(
                                     t_idx,
                                     BackendId::PulseAudio,
                                     PlatformStream::Pulse(stream),
                                 )
                             {
+                                inp.subscription = multi
+                                    .session_notifier()
+                                    .subscribe(inp.stream.ready_signal())
+                                    .ok();
+                                inp.stream.arm();
                                 opened_sink_inputs.insert((t_idx, si.index));
-                                let _ = multi.set_input_state(t_idx, ParticipationState::Active);
+                                let _ = multi.set_input_state(t_idx, ParticipationState::Starting);
                                 inputs.push(inp);
                             }
                         }
@@ -1964,447 +2079,345 @@ impl PlatformManager {
         }
 
         let working_rate = u64::from(multi.working_format().rate().max(1));
-        let mix_quantum = *block_frames;
-        let align_wait = Duration::from_nanos(req_ref.mixer_config().alignment_window_ns)
-            .min(Duration::from_millis(20));
-        let call_started = Instant::now();
+        let align_ns = req_ref.mixer_config().alignment_window_ns;
+        let idle_grace = Duration::from_nanos(req_ref.mixer_config().idle_grace_ns.max(align_ns));
 
-        loop {
-            let any_recently_active = inputs.iter().any(|inp| {
-                !inp.eof
-                    && inp
-                        .last_active
-                        .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
-            });
-            let mut waited_on_idle_leader = false;
-            let mut pushed_any = false;
+        for (t_idx, target) in req_ref.targets().iter().enumerate() {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let snap = multi.input_handles().get(t_idx).and_then(|h| h.snapshot());
+            let already_queued = snap.as_ref().map_or(0, |s| s.queued_packets);
+            if already_queued >= 6 {
+                continue;
+            }
 
-            for (t_idx, target) in req_ref.targets().iter().enumerate() {
-                let already_queued = multi
-                    .input_handles()
-                    .get(t_idx)
-                    .and_then(|h| h.snapshot())
-                    .map_or(0, |s| s.queued_packets);
-                if already_queued > 0 {
-                    pushed_any = true;
-                    continue;
-                }
+            let is_pa_proc_target = plan_ref.target_plans[t_idx].resolved_backend
+                == BackendId::PulseAudio
+                && matches!(target.kind(), TargetKind::Process | TargetKind::Application)
+                && !inputs
+                    .iter()
+                    .any(|inp| inp.target_idx == t_idx && inp.sub_reblocker.is_none());
 
-                let is_pa_proc_target = plan_ref.target_plans[t_idx].resolved_backend
-                    == BackendId::PulseAudio
-                    && matches!(target.kind(), TargetKind::Process | TargetKind::Application);
-
-                if !is_pa_proc_target {
-                    let Some(inp) = inputs
-                        .iter_mut()
-                        .find(|inp| inp.target_idx == t_idx && !inp.eof)
-                    else {
+            if !is_pa_proc_target {
+                let Some(inp) = inputs
+                    .iter_mut()
+                    .find(|inp| inp.target_idx == t_idx && !inp.eof)
+                else {
+                    let had_eof = inputs.iter().any(|inp| inp.target_idx == t_idx && inp.eof);
+                    if had_eof || manager_stopped {
+                        Self::finish_eof_slot(multi, req_ref, manager_stopped, t_idx);
+                    } else {
                         let _ = multi.set_input_state(t_idx, ParticipationState::Idle);
-                        continue;
-                    };
-                    let bpf = inp.stream.format().bytes_per_frame();
-                    let stream_rate = u64::from(inp.stream.format().rate().max(1));
-                    let is_resampled = stream_rate != working_rate;
-                    let in_quantum = ((stream_rate * mix_quantum as u64).div_ceil(working_rate)
-                        as usize)
-                        .clamp(1, MAX_FRAMES_PER_SLOT);
-                    let dst_bytes = in_quantum * bpf;
-                    if in_bytes_scratch.len() < dst_bytes {
-                        in_bytes_scratch.resize(dst_bytes, 0);
                     }
-                    let max_passes = if is_resampled { 3 } else { 2 };
+                    continue;
+                };
+                let bpf = inp.stream.format().bytes_per_frame();
+                let stream_rate = u64::from(inp.stream.format().rate().max(1));
+                let is_resampled = stream_rate != working_rate;
+                let base_quantum =
+                    (stream_rate * mix_quantum as u64).div_ceil(working_rate) as usize;
+                let is_cold = snap
+                    .as_ref()
+                    .is_some_and(|s| s.participation_state == ParticipationState::Starting);
+                let in_quantum = if is_resampled && is_cold && already_queued == 0 {
+                    base_quantum
+                        .saturating_add(32)
+                        .clamp(1, MAX_FRAMES_PER_SLOT)
+                } else {
+                    base_quantum.clamp(1, MAX_FRAMES_PER_SLOT)
+                };
+                let dst_bytes = in_quantum * bpf;
+                if in_bytes_scratch.len() < dst_bytes {
+                    in_bytes_scratch.resize(dst_bytes, 0);
+                }
+                let max_passes = 8usize;
 
-                    for pass in 0..max_passes {
-                        let is_this_active = inp
-                            .last_active
-                            .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
-                        let stream_timeout = if pass > 0 {
-                            timeout.min(Duration::from_millis(12))
-                        } else if is_this_active {
-                            timeout.min(Duration::from_millis(25))
-                        } else if !any_recently_active && !pushed_any && !waited_on_idle_leader {
-                            waited_on_idle_leader = true;
-                            timeout.min(Duration::from_millis(10))
-                        } else {
-                            Duration::ZERO
-                        };
-
-                        let mut got_res = None;
-                        for _attempt in 0..16 {
-                            if let Ok(res) = inp.stream.read_into_with_cancel(
-                                &mut in_bytes_scratch[..dst_bytes],
-                                in_quantum,
-                                stream_timeout,
-                                cancel.clone(),
-                            ) {
+                for pass in 0..max_passes {
+                    let mut got_res = None;
+                    for _attempt in 0..16 {
+                        match inp.stream.read_into_with_cancel(
+                            &mut in_bytes_scratch[..dst_bytes],
+                            in_quantum,
+                            Duration::ZERO,
+                            cancel.clone(),
+                        ) {
+                            Ok(res) => {
                                 if res.frames > 0 || res.reason != PartialReason::Boundary {
                                     got_res = Some(res);
                                     break;
                                 }
-                            } else {
-                                break;
                             }
+                            Err(_) => break,
                         }
-                        if let Some(res) = got_res {
-                            if res.frames > 0 {
-                                inp.last_active = Some(Instant::now());
-                                let now_ns = started_at.elapsed().as_nanos() as u64;
-                                let stamp = res.first_packet.and_then(|a| a.header.timestamp);
-                                let _ = multi.push_raw_input_bytes(
-                                    t_idx,
-                                    &in_bytes_scratch[..res.frames * bpf],
-                                    stamp,
-                                    now_ns,
-                                );
-                                if res.reason == PartialReason::Eof {
-                                    inp.eof = true;
-                                }
-                                let now_queued = multi
-                                    .input_handles()
-                                    .get(t_idx)
-                                    .and_then(|h| h.snapshot())
-                                    .map_or(0, |s| s.queued_packets);
-                                if now_queued > 0 {
-                                    pushed_any = true;
-                                    break;
-                                }
-                            } else {
-                                if res.reason == PartialReason::Eof {
-                                    inp.eof = true;
-                                }
-                                if pass == 0
-                                    && (inp.eof
-                                        || inp.last_active.is_none_or(|t| {
-                                            t.elapsed() >= Duration::from_millis(500)
-                                        }))
-                                {
-                                    let _ = multi.set_input_state(t_idx, ParticipationState::Idle);
-                                }
-                                break;
-                            }
-                        } else {
+                    }
+                    let Some(res) = got_res else {
+                        break;
+                    };
+                    if res.frames > 0 {
+                        inp.last_active = Some(Instant::now());
+                        let stamp = res.first_packet.and_then(|a| a.header.timestamp);
+                        let _ = multi.push_raw_input_bytes(
+                            t_idx,
+                            &in_bytes_scratch[..res.frames * bpf],
+                            stamp,
+                            now_ns,
+                        );
+                        if res.reason == PartialReason::Eof {
+                            inp.eof = true;
+                            Self::finish_eof_slot(multi, req_ref, manager_stopped, t_idx);
                             break;
                         }
+                        let now_queued = multi
+                            .input_handles()
+                            .get(t_idx)
+                            .and_then(|h| h.snapshot())
+                            .map_or(0, |s| s.queued_packets);
+                        if now_queued >= 6 {
+                            break;
+                        }
+                    } else {
+                        if res.reason == PartialReason::Eof {
+                            inp.eof = true;
+                            Self::finish_eof_slot(multi, req_ref, manager_stopped, t_idx);
+                            break;
+                        }
+                        if pass == 0 && inp.last_active.is_some_and(|t| t.elapsed() >= idle_grace) {
+                            let _ = multi.set_input_state(t_idx, ParticipationState::Idle);
+                        }
+                        break;
                     }
-                } else {
-                    let live_count = inputs
-                        .iter()
-                        .filter(|inp| {
-                            inp.target_idx == t_idx
-                                && (!inp.eof
-                                    || inp
-                                        .sub_reblocker
-                                        .as_ref()
-                                        .is_some_and(|r| r.buffered_frames() > 0))
-                        })
-                        .count();
-                    if live_count == 0 {
-                        let _ = multi.set_input_state(t_idx, ParticipationState::Idle);
+                }
+            } else {
+                let live_count = inputs
+                    .iter()
+                    .filter(|inp| {
+                        inp.target_idx == t_idx
+                            && (!inp.eof
+                                || inp
+                                    .sub_reblocker
+                                    .as_ref()
+                                    .is_some_and(|r| r.buffered_frames() > 0))
+                    })
+                    .count();
+                if live_count == 0 {
+                    let next_state = if manager_stopped {
+                        ParticipationState::Exited
+                    } else if !Self::is_linux_root_alive(target) {
+                        if matches!(target.on_root_exit(), OnRootExit::Wait { .. }) {
+                            ParticipationState::WaitingRelaunch
+                        } else {
+                            ParticipationState::Exited
+                        }
+                    } else {
+                        ParticipationState::Idle
+                    };
+                    let _ = multi.set_input_state(t_idx, next_state);
+                    continue;
+                }
+
+                for inp in inputs.iter_mut() {
+                    if inp.target_idx != t_idx || inp.eof {
                         continue;
                     }
-
-                    for inp in inputs.iter_mut() {
-                        if inp.target_idx != t_idx || inp.eof {
-                            continue;
-                        }
-                        let buffered = inp
+                    let sub_rate = inp.stream.format().rate().max(1);
+                    while !inp.eof {
+                        let cur_buf = inp
                             .sub_reblocker
                             .as_ref()
                             .map_or(0, FrameReblocker::buffered_frames);
-                        if buffered >= PA_PROC_QUANTUM_FRAMES {
-                            continue;
-                        }
-                        let is_this_active = inp
-                            .last_active
-                            .is_some_and(|t| t.elapsed() < Duration::from_millis(250));
-                        let mut rem_wait = if is_this_active {
-                            timeout.min(Duration::from_millis(25))
-                        } else if !any_recently_active && !pushed_any && !waited_on_idle_leader {
-                            waited_on_idle_leader = true;
-                            timeout.min(Duration::from_millis(10))
-                        } else {
-                            Duration::ZERO
-                        };
-
-                        while !inp.eof {
-                            let cur_buf = inp
-                                .sub_reblocker
-                                .as_ref()
-                                .map_or(0, FrameReblocker::buffered_frames);
-                            if cur_buf >= PA_PROC_QUANTUM_FRAMES {
-                                break;
+                        if cur_buf >= PA_PROC_QUANTUM_FRAMES {
+                            if inp.sub_ready_since_ns.is_none() {
+                                inp.sub_ready_since_ns = Some(now_ns);
                             }
-                            let need = PA_PROC_QUANTUM_FRAMES - cur_buf;
-                            let step_start = Instant::now();
-                            let mut got_res = None;
-                            for _attempt in 0..16 {
-                                if let Ok(res) = inp.stream.read_into_with_cancel(
-                                    &mut in_bytes_scratch[..need * 8],
-                                    need,
-                                    rem_wait,
-                                    cancel.clone(),
-                                ) {
+                            break;
+                        }
+                        let need = PA_PROC_QUANTUM_FRAMES - cur_buf;
+                        let mut got_res = None;
+                        for _attempt in 0..16 {
+                            match inp.stream.read_into_with_cancel(
+                                &mut in_bytes_scratch[..need * 8],
+                                need,
+                                Duration::ZERO,
+                                cancel.clone(),
+                            ) {
+                                Ok(res) => {
                                     if res.frames > 0 || res.reason != PartialReason::Boundary {
                                         got_res = Some(res);
                                         break;
                                     }
-                                } else {
-                                    break;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        let Some(res) = got_res else {
+                            break;
+                        };
+                        if res.frames > 0 {
+                            inp.last_active = Some(Instant::now());
+                            multi.record_input_activity(now_ns, res.frames, sub_rate);
+                            if let Some(ts) = res.first_packet.and_then(|a| a.header.timestamp) {
+                                inp.last_stamp = Some(ts);
+                            }
+                            let samp_cnt = res.frames * 2;
+                            for (k, b) in in_bytes_scratch[..res.frames * 8]
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .enumerate()
+                            {
+                                pulse_sub_f32[k] = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                            }
+                            if let Some(reblocker) = inp.sub_reblocker.as_mut() {
+                                let _ = reblocker.push_samples(&pulse_sub_f32[..samp_cnt]);
+                                if reblocker.buffered_frames() >= PA_PROC_QUANTUM_FRAMES
+                                    && inp.sub_ready_since_ns.is_none()
+                                {
+                                    inp.sub_ready_since_ns = Some(now_ns);
                                 }
                             }
-                            rem_wait = rem_wait.saturating_sub(step_start.elapsed());
-                            if let Some(res) = got_res {
-                                if res.frames > 0 {
-                                    inp.last_active = Some(Instant::now());
-                                    if let Some(ts) =
-                                        res.first_packet.and_then(|a| a.header.timestamp)
-                                    {
-                                        inp.last_stamp = Some(ts);
-                                    }
-                                    let samp_cnt = res.frames * 2;
-                                    for (k, b) in in_bytes_scratch[..res.frames * 8]
-                                        .as_chunks::<4>()
-                                        .0
-                                        .iter()
-                                        .enumerate()
-                                    {
-                                        pulse_sub_f32[k] =
-                                            f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                                    }
-                                    if let Some(reblocker) = inp.sub_reblocker.as_mut() {
-                                        let _ = reblocker.push_samples(&pulse_sub_f32[..samp_cnt]);
-                                    }
-                                    if res.reason == PartialReason::Eof {
-                                        inp.eof = true;
-                                        break;
-                                    }
-                                    if rem_wait.is_zero() {
-                                        break;
-                                    }
-                                } else {
-                                    if res.reason == PartialReason::Eof {
-                                        inp.eof = true;
-                                    }
-                                    break;
-                                }
-                            } else {
+                            if res.reason == PartialReason::Eof {
+                                inp.eof = true;
                                 break;
                             }
-                        }
-                    }
-
-                    // Bound peer alignment when a substream has a full quantum.
-                    let any_ready = inputs.iter().any(|inp| {
-                        inp.target_idx == t_idx
-                            && inp
-                                .sub_reblocker
-                                .as_ref()
-                                .is_some_and(|r| r.buffered_frames() >= PA_PROC_QUANTUM_FRAMES)
-                    });
-                    if any_ready && live_count > 1 {
-                        let align_started = Instant::now();
-                        for inp in inputs.iter_mut() {
-                            if inp.target_idx != t_idx || inp.eof {
-                                continue;
+                        } else {
+                            if res.reason == PartialReason::Eof {
+                                inp.eof = true;
                             }
-                            let allow_bounded_wait = *drained_blocks == 0
-                                || inp
-                                    .last_active
-                                    .is_none_or(|t| t.elapsed() < Duration::from_millis(500));
-                            while !inp.eof {
-                                let cur_buf = inp
-                                    .sub_reblocker
-                                    .as_ref()
-                                    .map_or(0, FrameReblocker::buffered_frames);
-                                if cur_buf >= PA_PROC_QUANTUM_FRAMES {
-                                    break;
-                                }
-                                let rem = if allow_bounded_wait {
-                                    align_wait.saturating_sub(align_started.elapsed())
-                                } else {
-                                    Duration::ZERO
-                                };
-                                let need = PA_PROC_QUANTUM_FRAMES - cur_buf;
-                                let mut got_res = None;
-                                for _attempt in 0..16 {
-                                    if let Ok(res) = inp.stream.read_into_with_cancel(
-                                        &mut in_bytes_scratch[..need * 8],
-                                        need,
-                                        rem,
-                                        cancel.clone(),
-                                    ) {
-                                        if res.frames > 0 || res.reason != PartialReason::Boundary {
-                                            got_res = Some(res);
-                                            break;
-                                        }
-                                    } else {
-                                        break;
-                                    }
-                                }
-                                if let Some(res) = got_res {
-                                    if res.frames > 0 {
-                                        inp.last_active = Some(Instant::now());
-                                        if let Some(ts) =
-                                            res.first_packet.and_then(|a| a.header.timestamp)
-                                        {
-                                            inp.last_stamp = Some(ts);
-                                        }
-                                        let samp_cnt = res.frames * 2;
-                                        for (k, b) in in_bytes_scratch[..res.frames * 8]
-                                            .as_chunks::<4>()
-                                            .0
-                                            .iter()
-                                            .enumerate()
-                                        {
-                                            pulse_sub_f32[k] =
-                                                f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                                        }
-                                        if let Some(reblocker) = inp.sub_reblocker.as_mut() {
-                                            let _ =
-                                                reblocker.push_samples(&pulse_sub_f32[..samp_cnt]);
-                                        }
-                                        if res.reason == PartialReason::Eof {
-                                            inp.eof = true;
-                                            break;
-                                        }
-                                        if rem.is_zero() {
-                                            break;
-                                        }
-                                    } else {
-                                        if res.reason == PartialReason::Eof {
-                                            inp.eof = true;
-                                        }
-                                        break;
-                                    }
-                                } else {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-
-                    let any_quantum_ready = inputs.iter().any(|inp| {
-                        inp.target_idx == t_idx
-                            && inp
-                                .sub_reblocker
-                                .as_ref()
-                                .is_some_and(|r| r.buffered_frames() >= PA_PROC_QUANTUM_FRAMES)
-                    });
-                    let max_eof_tail = if !any_quantum_ready {
-                        inputs
-                            .iter()
-                            .filter(|inp| inp.target_idx == t_idx && inp.eof)
-                            .filter_map(|inp| {
-                                inp.sub_reblocker.as_ref().map(|r| r.buffered_frames())
-                            })
-                            .max()
-                            .unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    let emit_frames = if any_quantum_ready {
-                        PA_PROC_QUANTUM_FRAMES
-                    } else {
-                        max_eof_tail
-                    };
-
-                    if emit_frames > 0 {
-                        let emit_samples = emit_frames * 2;
-                        pulse_sum_f32[..emit_samples].fill(0.0);
-                        let mut group_stamp = None;
-                        for inp in inputs.iter_mut() {
-                            if inp.target_idx != t_idx {
-                                continue;
-                            }
-                            let Some(reblocker) = inp.sub_reblocker.as_mut() else {
-                                continue;
-                            };
-                            if any_quantum_ready
-                                && reblocker.buffered_frames() >= PA_PROC_QUANTUM_FRAMES
-                            {
-                                if reblocker
-                                    .pop_block_into(&mut pulse_sub_f32[..emit_samples])
-                                    .unwrap_or(false)
-                                {
-                                    if group_stamp.is_none() {
-                                        group_stamp = inp.last_stamp;
-                                    }
-                                    for k in 0..emit_samples {
-                                        let val = pulse_sub_f32[k];
-                                        if val.is_finite() {
-                                            pulse_sum_f32[k] += val;
-                                        } else {
-                                            pulse_sum_f32[k] = f32::NAN;
-                                        }
-                                    }
-                                }
-                            } else if inp.eof && reblocker.buffered_frames() > 0 {
-                                let tail_frames = reblocker.buffered_frames().min(emit_frames);
-                                let tail_samples = tail_frames * 2;
-                                if reblocker
-                                    .peek_into(0, &mut pulse_sub_f32[..tail_samples])
-                                    .unwrap_or(false)
-                                {
-                                    reblocker.clear();
-                                    if group_stamp.is_none() {
-                                        group_stamp = inp.last_stamp;
-                                    }
-                                    for k in 0..tail_samples {
-                                        let val = pulse_sub_f32[k];
-                                        if val.is_finite() {
-                                            pulse_sum_f32[k] += val;
-                                        } else {
-                                            pulse_sum_f32[k] = f32::NAN;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        for (k, &s) in pulse_sum_f32[..emit_samples].iter().enumerate() {
-                            pulse_sum_bytes[k * 4..k * 4 + 4].copy_from_slice(&s.to_le_bytes());
-                        }
-                        let now_ns = started_at.elapsed().as_nanos() as u64;
-                        let _ = multi.push_raw_input_bytes(
-                            t_idx,
-                            &pulse_sum_bytes[..emit_samples * 4],
-                            group_stamp,
-                            now_ns,
-                        );
-                        *drained_blocks = drained_blocks.saturating_add(1);
-                        pushed_any = true;
-                    } else {
-                        let all_idle =
-                            inputs
-                                .iter()
-                                .filter(|inp| inp.target_idx == t_idx)
-                                .all(|inp| {
-                                    inp.eof
-                                        || inp.last_active.is_none_or(|t| {
-                                            t.elapsed() >= Duration::from_millis(500)
-                                        })
-                                });
-                        if all_idle {
-                            let _ = multi.set_input_state(t_idx, ParticipationState::Idle);
+                            break;
                         }
                     }
                 }
-            }
 
-            if pushed_any
-                || req_ref.mixer_config().silence_on_idle
-                || timeout.is_zero()
-                || call_started.elapsed() >= timeout
-                || cancel.is_cancelled()
-            {
-                break;
+                let mut earliest_ready_ns: Option<u64> = None;
+                let mut all_live_ready = true;
+                for inp in inputs.iter().filter(|inp| inp.target_idx == t_idx) {
+                    let buf = inp
+                        .sub_reblocker
+                        .as_ref()
+                        .map_or(0, FrameReblocker::buffered_frames);
+                    if buf >= PA_PROC_QUANTUM_FRAMES {
+                        let since = inp.sub_ready_since_ns.unwrap_or(now_ns);
+                        earliest_ready_ns =
+                            Some(earliest_ready_ns.map_or(since, |prev| prev.min(since)));
+                    } else if !inp.eof {
+                        all_live_ready = false;
+                    }
+                }
+
+                let all_idle = inputs
+                    .iter()
+                    .filter(|inp| inp.target_idx == t_idx)
+                    .all(|inp| {
+                        inp.eof || inp.last_active.is_some_and(|t| t.elapsed() >= idle_grace)
+                    });
+
+                let can_emit_quantum = match earliest_ready_ns {
+                    Some(_) if all_live_ready => true,
+                    Some(since) => now_ns >= since.saturating_add(align_ns),
+                    None => false,
+                };
+                let max_partial_tail = if earliest_ready_ns.is_none() {
+                    inputs
+                        .iter()
+                        .filter(|inp| inp.target_idx == t_idx && (inp.eof || all_idle))
+                        .filter_map(|inp| inp.sub_reblocker.as_ref().map(|r| r.buffered_frames()))
+                        .max()
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                let emit_frames = if can_emit_quantum {
+                    PA_PROC_QUANTUM_FRAMES
+                } else {
+                    max_partial_tail
+                };
+
+                if emit_frames > 0 {
+                    let emit_samples = emit_frames * 2;
+                    pulse_sum_f32[..emit_samples].fill(0.0);
+                    let mut group_stamp = None;
+                    for inp in inputs.iter_mut() {
+                        if inp.target_idx != t_idx {
+                            continue;
+                        }
+                        let Some(reblocker) = inp.sub_reblocker.as_mut() else {
+                            continue;
+                        };
+                        if can_emit_quantum && reblocker.buffered_frames() >= PA_PROC_QUANTUM_FRAMES
+                        {
+                            if reblocker
+                                .pop_block_into(&mut pulse_sub_f32[..emit_samples])
+                                .unwrap_or(false)
+                            {
+                                inp.sub_ready_since_ns = (reblocker.buffered_frames()
+                                    >= PA_PROC_QUANTUM_FRAMES)
+                                    .then_some(now_ns);
+                                if group_stamp.is_none() {
+                                    group_stamp = inp.last_stamp;
+                                }
+                                for k in 0..emit_samples {
+                                    let val = pulse_sub_f32[k];
+                                    if val.is_finite() {
+                                        pulse_sum_f32[k] += val;
+                                    } else {
+                                        pulse_sum_f32[k] = f32::NAN;
+                                    }
+                                }
+                            }
+                        } else if (inp.eof || all_idle) && reblocker.buffered_frames() > 0 {
+                            let tail_frames = reblocker.buffered_frames().min(emit_frames);
+                            let tail_samples = tail_frames * 2;
+                            if reblocker
+                                .peek_into(0, &mut pulse_sub_f32[..tail_samples])
+                                .unwrap_or(false)
+                            {
+                                reblocker.clear();
+                                inp.sub_ready_since_ns = None;
+                                if group_stamp.is_none() {
+                                    group_stamp = inp.last_stamp;
+                                }
+                                for k in 0..tail_samples {
+                                    let val = pulse_sub_f32[k];
+                                    if val.is_finite() {
+                                        pulse_sum_f32[k] += val;
+                                    } else {
+                                        pulse_sum_f32[k] = f32::NAN;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    for (k, &s) in pulse_sum_f32[..emit_samples].iter().enumerate() {
+                        pulse_sum_bytes[k * 4..k * 4 + 4].copy_from_slice(&s.to_le_bytes());
+                    }
+                    let _ = multi.push_raw_input_bytes(
+                        t_idx,
+                        &pulse_sum_bytes[..emit_samples * 4],
+                        group_stamp,
+                        now_ns,
+                    );
+                }
+                if all_idle {
+                    let all_eof = inputs
+                        .iter()
+                        .filter(|inp| inp.target_idx == t_idx)
+                        .all(|inp| {
+                            inp.eof
+                                && inp
+                                    .sub_reblocker
+                                    .as_ref()
+                                    .is_none_or(|r| r.buffered_frames() == 0)
+                        });
+                    if all_eof && (manager_stopped || !Self::is_linux_root_alive(target)) {
+                        Self::finish_eof_slot(multi, req_ref, manager_stopped, t_idx);
+                    } else {
+                        let _ = multi.set_input_state(t_idx, ParticipationState::Idle);
+                    }
+                }
             }
-            thread::park_timeout(
-                Duration::from_millis(5).min(timeout.saturating_sub(call_started.elapsed())),
-            );
         }
-
-        started_at.elapsed().as_nanos() as u64
     }
 }
 
@@ -2453,9 +2466,12 @@ impl CaptureManagerBackend for PlatformManager {
 
     fn output_format(&self) -> Option<&Arc<Format>> {
         match &self.engine {
-            PlatformExecutionEngine::PassThrough { stream, .. } => {
-                stream.as_ref().map(AudioStreamBackend::format)
-            }
+            PlatformExecutionEngine::PassThrough {
+                stream, post_stage, ..
+            } => post_stage
+                .as_ref()
+                .map(|ps| ps.output_format())
+                .or_else(|| stream.as_ref().map(AudioStreamBackend::format)),
             PlatformExecutionEngine::SoftwareMix { multi, .. } => Some(multi.output_format()),
         }
     }
@@ -2571,7 +2587,7 @@ impl CaptureManagerBackend for PlatformManager {
                 copies: Default::default(),
             });
         }
-        if self.stopped {
+        if self.aborted {
             return Ok(ReadResult {
                 frames: 0,
                 chunks: Vec::new(),
@@ -2606,59 +2622,99 @@ impl CaptureManagerBackend for PlatformManager {
         }
         drop(_guard);
 
+        let req_ref = &self.request;
+        let plan_ref = &self.plan;
+        let paths_ref = &self.paths;
+        let policy = self.policy;
+        let timing = self.timing;
+        let manager_stopped = self.stopped;
         match &mut self.engine {
-            PlatformExecutionEngine::PassThrough { stream, .. } => {
-                let Some(active) = stream.as_mut() else {
-                    return Ok(ReadResult {
-                        frames: 0,
-                        chunks: Vec::new(),
-                        first_packet: None,
-                        last_packet: None,
-                        reason: PartialReason::Eof,
-                        control: None,
-                        copies: Default::default(),
-                    });
-                };
-                let res = active.read_with_cancel(frames, timeout, cancel)?;
-                if res.frames > 0 {
-                    self.last_metadata = Some(MixedBlockMetadata {
-                        membership_version: self.segment_counter,
-                        contributing_mask: 1,
-                        late_inputs: 0,
-                        failed_inputs: 0,
-                        nonfinite_inputs: 0,
-                        synthesized_silence: false,
-                        clipped_samples: 0,
-                        nonfinite_samples: 0,
-                        drift_slips: 0,
-                        skew_estimate_ns: Some(0),
-                        skew_uncertainty_ns: Some(0),
-                    });
-                }
-                Ok(res)
-            }
-            PlatformExecutionEngine::SoftwareMix { multi, .. } => {
-                if let Some((res, meta)) = multi.try_pop_pending_owned(frames)? {
+            PlatformExecutionEngine::PassThrough {
+                stream, post_stage, ..
+            } => {
+                if let Some(st) = post_stage.as_mut() {
+                    let (res, meta) = st.read_owned(
+                        stream.as_mut(),
+                        frames,
+                        CallerWait::from_timeout(timeout),
+                        &cancel,
+                        self.segment_counter,
+                        None,
+                    )?;
                     self.last_metadata = Some(meta);
-                    return Ok(res);
+                    Ok(res)
+                } else {
+                    let Some(active) = stream.as_mut() else {
+                        return Ok(ReadResult {
+                            frames: 0,
+                            chunks: Vec::new(),
+                            first_packet: None,
+                            last_packet: None,
+                            reason: PartialReason::Eof,
+                            control: None,
+                            copies: Default::default(),
+                        });
+                    };
+                    let res = active.read_with_cancel(frames, timeout, cancel)?;
+                    if res.frames > 0 {
+                        self.last_metadata = Some(MixedBlockMetadata {
+                            membership_version: self.segment_counter,
+                            contributing_mask: 1,
+                            late_inputs: 0,
+                            failed_inputs: 0,
+                            nonfinite_inputs: 0,
+                            synthesized_silence: false,
+                            clipped_samples: 0,
+                            nonfinite_samples: 0,
+                            drift_slips: 0,
+                            skew_estimate_ns: Some(0),
+                            skew_uncertainty_ns: Some(0),
+                        });
+                    }
+                    Ok(res)
                 }
-                let now_ns = self.drain_software_mix_inputs(timeout, &cancel);
-                if cancel.is_cancelled() {
-                    return Ok(ReadResult {
-                        frames: 0,
-                        chunks: Vec::new(),
-                        first_packet: None,
-                        last_packet: None,
-                        reason: PartialReason::Cancelled,
-                        control: None,
-                        copies: Default::default(),
-                    });
-                }
-                let align_ns = self.request.mixer_config().alignment_window_ns;
-                let PlatformExecutionEngine::SoftwareMix { multi, .. } = &self.engine else {
-                    unreachable!()
-                };
-                let (res, meta) = multi.read_mixed_owned(frames, now_ns, align_ns)?;
+            }
+            PlatformExecutionEngine::SoftwareMix {
+                block_frames,
+                multi,
+                inputs,
+                opened_sink_inputs,
+                pa_sub_watch,
+                last_sink_input_scan,
+                in_bytes_scratch,
+                pulse_sub_f32,
+                pulse_sum_f32,
+                pulse_sum_bytes,
+                ..
+            } => {
+                let mix_quantum = *block_frames;
+                let (res, meta) = multi.schedule_mixed_owned(
+                    frames,
+                    CallerWait::from_timeout(timeout),
+                    &cancel,
+                    |multi_inner, now_ns| {
+                        Self::drain_software_mix_once(
+                            req_ref,
+                            plan_ref,
+                            paths_ref,
+                            policy,
+                            timing,
+                            manager_stopped,
+                            mix_quantum,
+                            multi_inner,
+                            inputs,
+                            opened_sink_inputs,
+                            pa_sub_watch,
+                            last_sink_input_scan,
+                            in_bytes_scratch,
+                            pulse_sub_f32,
+                            pulse_sum_f32,
+                            pulse_sum_bytes,
+                            now_ns,
+                            &cancel,
+                        );
+                    },
+                )?;
                 self.last_metadata = Some(meta);
                 Ok(res)
             }
@@ -2700,7 +2756,7 @@ impl CaptureManagerBackend for PlatformManager {
                 copies: Default::default(),
             });
         }
-        if self.stopped {
+        if self.aborted {
             return Ok(ReadResult {
                 frames: 0,
                 chunks: Vec::new(),
@@ -2735,63 +2791,101 @@ impl CaptureManagerBackend for PlatformManager {
         }
         drop(_guard);
 
+        let req_ref = &self.request;
+        let plan_ref = &self.plan;
+        let paths_ref = &self.paths;
+        let policy = self.policy;
+        let timing = self.timing;
+        let manager_stopped = self.stopped;
         match &mut self.engine {
-            PlatformExecutionEngine::PassThrough { stream, .. } => {
-                let Some(active) = stream.as_mut() else {
-                    return Ok(ReadResult {
-                        frames: 0,
-                        chunks: Vec::new(),
-                        first_packet: None,
-                        last_packet: None,
-                        reason: PartialReason::Eof,
-                        control: None,
-                        copies: Default::default(),
-                    });
-                };
-                let res = active.read_into_with_cancel(destination, frames, timeout, cancel)?;
-                if res.frames > 0 {
-                    self.last_metadata = Some(MixedBlockMetadata {
-                        membership_version: self.segment_counter,
-                        contributing_mask: 1,
-                        late_inputs: 0,
-                        failed_inputs: 0,
-                        nonfinite_inputs: 0,
-                        synthesized_silence: false,
-                        clipped_samples: 0,
-                        nonfinite_samples: 0,
-                        drift_slips: 0,
-                        skew_estimate_ns: Some(0),
-                        skew_uncertainty_ns: Some(0),
-                    });
-                }
-                Ok(res)
-            }
-            PlatformExecutionEngine::SoftwareMix { multi, .. } => {
-                let out_stride = multi.output_format().bytes_per_frame();
-                if destination.len() < frames.saturating_mul(out_stride) {
-                    return Err(ReadError::InvalidDestination);
-                }
-                if let Some((res, meta)) = multi.try_pop_pending_into(destination, frames)? {
+            PlatformExecutionEngine::PassThrough {
+                stream, post_stage, ..
+            } => {
+                if let Some(st) = post_stage.as_mut() {
+                    let (res, meta) = st.read_into(
+                        stream.as_mut(),
+                        destination,
+                        frames,
+                        CallerWait::from_timeout(timeout),
+                        &cancel,
+                        self.segment_counter,
+                        None,
+                    )?;
                     self.last_metadata = Some(meta);
-                    return Ok(res);
+                    Ok(res)
+                } else {
+                    let Some(active) = stream.as_mut() else {
+                        return Ok(ReadResult {
+                            frames: 0,
+                            chunks: Vec::new(),
+                            first_packet: None,
+                            last_packet: None,
+                            reason: PartialReason::Eof,
+                            control: None,
+                            copies: Default::default(),
+                        });
+                    };
+                    let res = active.read_into_with_cancel(destination, frames, timeout, cancel)?;
+                    if res.frames > 0 {
+                        self.last_metadata = Some(MixedBlockMetadata {
+                            membership_version: self.segment_counter,
+                            contributing_mask: 1,
+                            late_inputs: 0,
+                            failed_inputs: 0,
+                            nonfinite_inputs: 0,
+                            synthesized_silence: false,
+                            clipped_samples: 0,
+                            nonfinite_samples: 0,
+                            drift_slips: 0,
+                            skew_estimate_ns: Some(0),
+                            skew_uncertainty_ns: Some(0),
+                        });
+                    }
+                    Ok(res)
                 }
-                let now_ns = self.drain_software_mix_inputs(timeout, &cancel);
-                if cancel.is_cancelled() {
-                    return Ok(ReadResult {
-                        frames: 0,
-                        chunks: Vec::new(),
-                        first_packet: None,
-                        last_packet: None,
-                        reason: PartialReason::Cancelled,
-                        control: None,
-                        copies: Default::default(),
-                    });
-                }
-                let align_ns = self.request.mixer_config().alignment_window_ns;
-                let PlatformExecutionEngine::SoftwareMix { multi, .. } = &self.engine else {
-                    unreachable!()
-                };
-                let (res, meta) = multi.read_mixed_into(destination, frames, now_ns, align_ns)?;
+            }
+            PlatformExecutionEngine::SoftwareMix {
+                block_frames,
+                multi,
+                inputs,
+                opened_sink_inputs,
+                pa_sub_watch,
+                last_sink_input_scan,
+                in_bytes_scratch,
+                pulse_sub_f32,
+                pulse_sum_f32,
+                pulse_sum_bytes,
+                ..
+            } => {
+                let mix_quantum = *block_frames;
+                let (res, meta) = multi.schedule_mixed_into(
+                    destination,
+                    frames,
+                    CallerWait::from_timeout(timeout),
+                    &cancel,
+                    |multi_inner, now_ns| {
+                        Self::drain_software_mix_once(
+                            req_ref,
+                            plan_ref,
+                            paths_ref,
+                            policy,
+                            timing,
+                            manager_stopped,
+                            mix_quantum,
+                            multi_inner,
+                            inputs,
+                            opened_sink_inputs,
+                            pa_sub_watch,
+                            last_sink_input_scan,
+                            in_bytes_scratch,
+                            pulse_sub_f32,
+                            pulse_sum_f32,
+                            pulse_sum_bytes,
+                            now_ns,
+                            &cancel,
+                        );
+                    },
+                )?;
                 self.last_metadata = Some(meta);
                 Ok(res)
             }
@@ -2803,10 +2897,22 @@ impl CaptureManagerBackend for PlatformManager {
         self.default_observer = None;
         self.default_source_observer = None;
         if mode == Stop::Abort {
+            self.aborted = true;
             self.pending_boundary = None;
         }
         match &mut self.engine {
-            PlatformExecutionEngine::PassThrough { stream, topology } => {
+            PlatformExecutionEngine::PassThrough {
+                stream,
+                post_stage,
+                topology,
+            } => {
+                if let Some(st) = post_stage.as_mut() {
+                    if mode == Stop::Abort {
+                        st.clear_pending_output();
+                        st.detach_stream();
+                    }
+                    let _ = st.session_notifier().notify();
+                }
                 if let Some(active) = stream.as_ref() {
                     active.stop(mode);
                 }
@@ -2824,10 +2930,14 @@ impl CaptureManagerBackend for PlatformManager {
                 if mode == Stop::Abort {
                     multi.clear_pending_output();
                 }
+                let _ = multi.session_notifier().notify();
                 if let Some(mut watch) = pa_sub_watch.take() {
                     watch.stop_and_join();
                 }
                 for inp in inputs {
+                    if mode == Stop::Abort {
+                        inp.subscription = None;
+                    }
                     inp.stream.stop(mode);
                 }
                 for (_, topo) in sub_topologies {
@@ -2840,7 +2950,9 @@ impl CaptureManagerBackend for PlatformManager {
     fn wait_cleanup(&mut self, timeout: Duration) -> bool {
         let started = Instant::now();
         match &mut self.engine {
-            PlatformExecutionEngine::PassThrough { stream, topology } => {
+            PlatformExecutionEngine::PassThrough {
+                stream, topology, ..
+            } => {
                 if let Some(topo) = topology {
                     topo.shutdown();
                 }
@@ -2872,7 +2984,9 @@ impl CaptureManagerBackend for PlatformManager {
 
     fn resources_done(&self) -> bool {
         match &self.engine {
-            PlatformExecutionEngine::PassThrough { stream, topology } => {
+            PlatformExecutionEngine::PassThrough {
+                stream, topology, ..
+            } => {
                 stream
                     .as_ref()
                     .is_none_or(AudioStreamBackend::resources_done)
@@ -3152,6 +3266,120 @@ mod tests {
         )
         .err();
         assert_eq!(strict_err, Some(CapabilityError::UnsupportedFormat));
+
+        let pt_budget = StorageBudget::new(8, 32 * 1024 * 1024).unwrap();
+        let fmt_pt = Arc::new(
+            Format::new(
+                SampleType::F32,
+                ByteOrder::Little,
+                48_000,
+                2,
+                Layout::Known(Arc::from([Channel::FrontLeft, Channel::FrontRight])),
+            )
+            .unwrap(),
+        );
+        let pt_t = CaptureTarget::device("pw-pt-conv")
+            .unwrap()
+            .with_backend(BackendId::PipeWire)
+            .with_gain(0.5)
+            .unwrap();
+        let pt_stream = PlatformStream::PipeWire(PipeWireStream::from_synthetic_packets(
+            fmt_pt.clone(),
+            1,
+            make_tone_packets_f32_stereo(48_000, 1000.0, 1000.0, 60, 480),
+            &pt_budget,
+        )?);
+        let i16_16k = Format::new(
+            SampleType::I16,
+            ByteOrder::Little,
+            16_000,
+            1,
+            Layout::Known(Arc::from([Channel::Mono])),
+        )
+        .unwrap();
+        let conv_cfg = crate::core::schema::OutputConverterConfig::new(
+            i16_16k,
+            crate::core::schema::DitherMode::None,
+        );
+        let mut conv_mgr = CaptureManager::from_backend(PlatformManager::from_synthetic_streams(
+            CaptureRequest::single(pt_t).with_output_converter(Some(conv_cfg)),
+            vec![(BackendId::PipeWire, pt_stream)],
+            pt_budget,
+        )?);
+        assert!(!conv_mgr.is_software_mix());
+        assert_eq!(conv_mgr.output_format().unwrap().rate(), 16_000);
+        assert_eq!(conv_mgr.output_format().unwrap().channels(), 1);
+        assert_eq!(conv_mgr.output_format().unwrap().sample(), SampleType::I16);
+        let mut i16_dst = [0u8; 160 * 2];
+        let first_pt = conv_mgr
+            .read_into(&mut i16_dst, 160, Duration::from_millis(40))
+            .unwrap();
+        assert!(first_pt.frames == 150 || first_pt.frames == 160);
+        let second_pt = conv_mgr
+            .read_into(&mut i16_dst, 160, Duration::from_millis(40))
+            .unwrap();
+        assert_eq!(second_pt.frames, 160);
+        let pt_allocs = allocation_counter::measure(|| {
+            for _ in 0..32 {
+                let r = conv_mgr
+                    .read_into(&mut i16_dst, 160, Duration::from_millis(40))
+                    .unwrap();
+                assert_eq!(r.frames, 160);
+            }
+        });
+        assert_eq!(pt_allocs.count_total, 0);
+        drop(conv_mgr);
+
+        // Live silent peer (`!close_on_exhaust`) + active peer delivers first block in `< 15 ms`
+        // (`0` `20 ms` silent-peer stall) and cleans up in `< 25 ms`.
+        let quiet_budget = StorageBudget::new(8, 16 * 1024 * 1024).unwrap();
+        let silent_t = CaptureTarget::input_device("pa-quiet-mic")
+            .unwrap()
+            .with_backend(BackendId::PulseAudio);
+        let active_t = CaptureTarget::device("pw-active-sys")
+            .unwrap()
+            .with_backend(BackendId::PipeWire);
+        let silent_s = PlatformStream::PipeWire(PipeWireStream::from_synthetic_packets_ext(
+            fmt_pt.clone(),
+            2,
+            Vec::new(),
+            false,
+            &quiet_budget,
+        )?);
+        let active_s = PlatformStream::PipeWire(PipeWireStream::from_synthetic_packets_ext(
+            fmt_pt,
+            1,
+            make_tone_packets_f32_stereo(48_000, 1000.0, 1000.0, 8, 480),
+            false,
+            &quiet_budget,
+        )?);
+        let mut quiet_mgr = CaptureManager::from_backend(PlatformManager::from_synthetic_streams(
+            CaptureRequest::new(vec![silent_t, active_t]),
+            vec![
+                (BackendId::PulseAudio, silent_s),
+                (BackendId::PipeWire, active_s),
+            ],
+            quiet_budget,
+        )?);
+        let mut q_dst = [0u8; 256 * 8];
+        let t_first = Instant::now();
+        let q_res = quiet_mgr
+            .read_into(&mut q_dst, 256, Duration::from_millis(200))
+            .unwrap();
+        let first_lat = t_first.elapsed();
+        assert_eq!(q_res.frames, 256);
+        assert!(
+            first_lat < Duration::from_millis(15),
+            "expected < 15ms first block without 20ms silent-peer stall, got {first_lat:?}"
+        );
+        let t_stop = Instant::now();
+        quiet_mgr.stop(Stop::Abort);
+        assert!(quiet_mgr.wait_cleanup(Duration::from_millis(500)));
+        assert!(
+            t_stop.elapsed() < Duration::from_millis(25),
+            "expected < 25ms event-driven wait_cleanup, got {:?}",
+            t_stop.elapsed()
+        );
         Ok(())
     }
 }

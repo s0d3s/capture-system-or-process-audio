@@ -5,10 +5,12 @@ use crate::schema::{
 };
 use std::sync::Arc;
 
-pub const MAX_RESAMPLER_HALF_WING_TAPS: usize = 16;
-pub const INPUT_NORMALIZER_HALF_WING_TAPS: usize = 32;
-pub const INPUT_NORMALIZER_TAPS: usize = 64; // k in -31..=32
-pub const INPUT_NORMALIZER_POLYPHASE_STEPS: usize = 1024;
+pub const POLYPHASE_RESAMPLER_HALF_WING_TAPS: usize = 32;
+pub const POLYPHASE_RESAMPLER_TAPS: usize = 64; // k in -31..=32
+pub const POLYPHASE_RESAMPLER_STEPS: usize = 1024;
+pub const INPUT_NORMALIZER_HALF_WING_TAPS: usize = POLYPHASE_RESAMPLER_HALF_WING_TAPS;
+pub const INPUT_NORMALIZER_TAPS: usize = POLYPHASE_RESAMPLER_TAPS;
+pub const INPUT_NORMALIZER_POLYPHASE_STEPS: usize = POLYPHASE_RESAMPLER_STEPS;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ChannelMappingKind {
@@ -73,11 +75,244 @@ pub fn validate_channel_mapping(
     }
 }
 
+/// Stateful causal 64-tap (`L = 32`), 1025-phase 4-term Blackman-Harris polyphase sinc resampler.
+///
+/// Tracks exact rational phase (`step_p / step_q`) in 64-bit integer modulo arithmetic and
+/// executes with `0` heap allocations in steady state when `in_frames <= max_input_frames_per_call`.
+pub struct PolyphaseResampler {
+    in_rate: u32,
+    out_rate: u32,
+    channels: usize,
+    step_p: u64,
+    step_q: u64,
+    phase_num: u64,
+    cursor_in: usize,
+    has_unflushed_tail: bool,
+    polyphase_table: Vec<[f32; POLYPHASE_RESAMPLER_TAPS]>,
+    history: Vec<f32>,
+}
+
+impl PolyphaseResampler {
+    pub fn new(
+        in_rate: u32,
+        out_rate: u32,
+        channels: usize,
+        max_input_frames_per_call: usize,
+    ) -> Result<Self, Reason> {
+        if in_rate == 0 || out_rate == 0 || channels == 0 || max_input_frames_per_call == 0 {
+            return Err(Reason::InvalidFormat);
+        }
+        let g = gcd_u64(u64::from(in_rate), u64::from(out_rate));
+        let step_p = u64::from(in_rate) / g;
+        let step_q = u64::from(out_rate) / g;
+        let lead_zeros = POLYPHASE_RESAMPLER_HALF_WING_TAPS - 1;
+        let is_resampled = in_rate != out_rate;
+        let polyphase_table = build_polyphase_sinc_table(in_rate, out_rate);
+        let history_cap = if is_resampled {
+            (POLYPHASE_RESAMPLER_TAPS
+                + max_input_frames_per_call.max(POLYPHASE_RESAMPLER_HALF_WING_TAPS)
+                + 64)
+                .checked_mul(channels)
+                .ok_or(Reason::Capacity(CapacityError::Overflow))?
+        } else {
+            0
+        };
+        let mut history = Vec::with_capacity(history_cap);
+        if is_resampled {
+            history.resize(lead_zeros * channels, 0.0);
+        }
+        Ok(Self {
+            in_rate,
+            out_rate,
+            channels,
+            step_p,
+            step_q,
+            phase_num: 0,
+            cursor_in: lead_zeros,
+            has_unflushed_tail: false,
+            polyphase_table,
+            history,
+        })
+    }
+
+    #[inline]
+    pub fn in_rate(&self) -> u32 {
+        self.in_rate
+    }
+
+    #[inline]
+    pub fn out_rate(&self) -> u32 {
+        self.out_rate
+    }
+
+    #[inline]
+    pub fn channels(&self) -> usize {
+        self.channels
+    }
+
+    #[inline]
+    pub fn is_resampled(&self) -> bool {
+        self.in_rate != self.out_rate
+    }
+
+    #[inline]
+    pub fn has_unflushed_tail(&self) -> bool {
+        self.has_unflushed_tail
+    }
+
+    #[inline]
+    pub fn group_delay_input_frames(&self) -> usize {
+        if self.is_resampled() {
+            POLYPHASE_RESAMPLER_HALF_WING_TAPS
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub fn max_output_frames(&self, max_input_frames: usize) -> usize {
+        if !self.is_resampled() {
+            max_input_frames
+        } else {
+            let eff_in = max_input_frames.max(POLYPHASE_RESAMPLER_HALF_WING_TAPS);
+            ((eff_in as u64)
+                .saturating_mul(u64::from(self.out_rate))
+                .div_ceil(u64::from(self.in_rate)) as usize)
+                + 64
+        }
+    }
+
+    pub fn reset(&mut self) {
+        let lead_zeros = POLYPHASE_RESAMPLER_HALF_WING_TAPS - 1;
+        self.phase_num = 0;
+        self.cursor_in = lead_zeros;
+        self.has_unflushed_tail = false;
+        self.history.clear();
+        if self.is_resampled() {
+            self.history.resize(lead_zeros * self.channels, 0.0);
+        }
+    }
+
+    /// Resample interleaved `in_samples` (`channels` per frame) into `out_f32`.
+    /// Returns the number of output frames appended to `out_f32` (after clearing it).
+    pub fn process_into(
+        &mut self,
+        in_samples: &[f32],
+        out_f32: &mut Vec<f32>,
+    ) -> Result<usize, Reason> {
+        let out_ch = self.channels;
+        if !in_samples.len().is_multiple_of(out_ch) {
+            return Err(Reason::IncompleteFrame);
+        }
+        out_f32.clear();
+        let in_frames = in_samples.len() / out_ch;
+        if in_frames == 0 {
+            return Ok(0);
+        }
+        if !self.is_resampled() {
+            out_f32.extend_from_slice(in_samples);
+            return Ok(in_frames);
+        }
+        if self.history.len() + in_samples.len() > self.history.capacity() {
+            return Err(Reason::Capacity(CapacityError::ExceedsByteCeiling));
+        }
+        self.history.extend_from_slice(in_samples);
+        self.has_unflushed_tail = true;
+        Ok(self.drain_history_into(out_f32))
+    }
+
+    /// Flush the causal `32`-frame right wing once into `out_f32` and reset filter history so
+    /// subsequent active bursts start cleanly without a `32`-frame zero phase shift (`0` allocs).
+    pub fn flush_tail_into(&mut self, out_f32: &mut Vec<f32>) -> Result<usize, Reason> {
+        out_f32.clear();
+        if !self.is_resampled() || !self.has_unflushed_tail {
+            return Ok(0);
+        }
+        let zero_samples = POLYPHASE_RESAMPLER_HALF_WING_TAPS * self.channels;
+        if self.history.len() + zero_samples > self.history.capacity() {
+            return Err(Reason::Capacity(CapacityError::ExceedsByteCeiling));
+        }
+        self.history.resize(self.history.len() + zero_samples, 0.0);
+        let produced = self.drain_history_into(out_f32);
+        self.reset();
+        Ok(produced)
+    }
+
+    fn drain_history_into(&mut self, out_f32: &mut Vec<f32>) -> usize {
+        let out_ch = self.channels;
+        let frames_in_buf = self.history.len() / out_ch;
+        let scale_num = self.step_q;
+        let inv_scale = 1.0 / (scale_num as f64);
+        let table_steps = POLYPHASE_RESAMPLER_STEPS as u128;
+        let mut produced_frames = 0usize;
+
+        while self.cursor_in + POLYPHASE_RESAMPLER_HALF_WING_TAPS < frames_in_buf {
+            let scaled = u128::from(self.phase_num) * table_steps;
+            let idx0 = (scaled / u128::from(scale_num)) as usize;
+            let rem = (scaled % u128::from(scale_num)) as f64;
+            let frac = (rem * inv_scale) as f32;
+            let row0 = &self.polyphase_table[idx0];
+            let row1 = &self.polyphase_table[idx0 + 1];
+            let base_frame = self.cursor_in - (POLYPHASE_RESAMPLER_HALF_WING_TAPS - 1);
+            let window = &self.history
+                [base_frame * out_ch..(base_frame + POLYPHASE_RESAMPLER_TAPS) * out_ch];
+
+            if out_ch == 2 {
+                let mut acc_l = 0.0_f64;
+                let mut acc_r = 0.0_f64;
+                for t_idx in 0..POLYPHASE_RESAMPLER_TAPS {
+                    let w = f64::from(row0[t_idx] + frac * (row1[t_idx] - row0[t_idx]));
+                    let pair_base = t_idx * 2;
+                    acc_l += f64::from(window[pair_base]) * w;
+                    acc_r += f64::from(window[pair_base + 1]) * w;
+                }
+                out_f32.push(acc_l as f32);
+                out_f32.push(acc_r as f32);
+            } else if out_ch == 1 {
+                let mut acc = 0.0_f64;
+                for t_idx in 0..POLYPHASE_RESAMPLER_TAPS {
+                    let w = f64::from(row0[t_idx] + frac * (row1[t_idx] - row0[t_idx]));
+                    acc += f64::from(window[t_idx]) * w;
+                }
+                out_f32.push(acc as f32);
+            } else {
+                for ch in 0..out_ch {
+                    let mut acc = 0.0_f64;
+                    for t_idx in 0..POLYPHASE_RESAMPLER_TAPS {
+                        let w = f64::from(row0[t_idx] + frac * (row1[t_idx] - row0[t_idx]));
+                        acc += f64::from(window[t_idx * out_ch + ch]) * w;
+                    }
+                    out_f32.push(acc as f32);
+                }
+            }
+            produced_frames += 1;
+
+            let next_num = self.phase_num + self.step_p;
+            self.cursor_in += (next_num / self.step_q) as usize;
+            self.phase_num = next_num % self.step_q;
+        }
+
+        let keep_lead = POLYPHASE_RESAMPLER_HALF_WING_TAPS - 1;
+        let consumed = self.cursor_in.saturating_sub(keep_lead);
+        if consumed > 0 {
+            let total_samples = self.history.len();
+            let drop_samples = consumed * out_ch;
+            self.history.copy_within(drop_samples..total_samples, 0);
+            self.history.truncate(total_samples - drop_samples);
+            self.cursor_in -= consumed;
+        }
+
+        produced_frames
+    }
+}
+
 /// Preallocated output converter running off acquisition threads.
 pub struct OutputConverter {
     input_format: Format,
     config: OutputConverterConfig,
+    max_frames_per_block: usize,
     mapping: ChannelMappingKind,
+    resampler: PolyphaseResampler,
     sample_counter: u64,
     stats: ConversionStats,
     decode_scratch: Vec<f32>,
@@ -97,20 +332,29 @@ impl OutputConverter {
         let mapping = validate_channel_mapping(&input_format, &config.target_format)?;
         let in_ch = usize::from(input_format.channels());
         let out_ch = usize::from(config.target_format.channels());
-        let max_out_frames = (max_frames_per_block as u64)
-            .saturating_mul(u64::from(config.target_format.rate()))
-            .div_ceil(u64::from(input_format.rate())) as usize
-            + 64;
+        let resampler = PolyphaseResampler::new(
+            input_format.rate(),
+            config.target_format.rate(),
+            out_ch,
+            max_frames_per_block,
+        )?;
+        let resampled_cap = if resampler.is_resampled() {
+            resampler.max_output_frames(max_frames_per_block) * out_ch
+        } else {
+            0
+        };
 
         Ok(Self {
             input_format,
             config,
+            max_frames_per_block,
             mapping,
+            resampler,
             sample_counter: 0,
             stats: ConversionStats::default(),
             decode_scratch: Vec::with_capacity(max_frames_per_block * in_ch),
             mapped_scratch: Vec::with_capacity(max_frames_per_block * out_ch),
-            resampled_scratch: Vec::with_capacity(max_out_frames * out_ch),
+            resampled_scratch: Vec::with_capacity(resampled_cap),
         })
     }
 
@@ -122,23 +366,66 @@ impl OutputConverter {
         &self.config.target_format
     }
 
+    #[inline]
+    pub fn dither(&self) -> DitherMode {
+        self.config.dither
+    }
+
+    #[inline]
+    pub fn seed(&self) -> u64 {
+        self.config.seed
+    }
+
+    #[inline]
+    pub fn has_unflushed_tail(&self) -> bool {
+        self.resampler.has_unflushed_tail()
+    }
+
+    #[inline]
+    pub fn max_output_frames(&self, max_input_frames: usize) -> usize {
+        self.resampler.max_output_frames(max_input_frames)
+    }
+
     pub fn group_delay_input_frames(&self) -> usize {
-        if self.input_format.rate() == self.config.target_format.rate() {
-            0
-        } else {
-            MAX_RESAMPLER_HALF_WING_TAPS
-        }
+        self.resampler.group_delay_input_frames()
     }
 
     pub fn stats(&self) -> ConversionStats {
         self.stats
     }
 
+    /// Reset resampler history at a continuity boundary without changing formats.
+    pub fn reset(&mut self) {
+        self.resampler.reset();
+        self.stats.reset_boundaries = self.stats.reset_boundaries.saturating_add(1);
+    }
+
     /// Reset converter history at a continuity/format boundary or reconfigure for a new native input format.
     pub fn reset_for_input_format(&mut self, new_input_format: Format) -> Result<(), Reason> {
         let mapping = validate_channel_mapping(&new_input_format, &self.config.target_format)?;
+        let in_ch = usize::from(new_input_format.channels());
+        let out_ch = usize::from(self.config.target_format.channels());
+        let resampler = PolyphaseResampler::new(
+            new_input_format.rate(),
+            self.config.target_format.rate(),
+            out_ch,
+            self.max_frames_per_block,
+        )?;
+        let needed_decode = self.max_frames_per_block * in_ch;
+        if self.decode_scratch.capacity() < needed_decode {
+            self.decode_scratch
+                .reserve(needed_decode - self.decode_scratch.len());
+        }
+        if resampler.is_resampled() {
+            let needed_resampled = resampler.max_output_frames(self.max_frames_per_block) * out_ch;
+            if self.resampled_scratch.capacity() < needed_resampled {
+                self.resampled_scratch
+                    .reserve(needed_resampled - self.resampled_scratch.len());
+            }
+        }
         self.input_format = new_input_format;
         self.mapping = mapping;
+        self.resampler = resampler;
         self.stats.reset_boundaries = self.stats.reset_boundaries.saturating_add(1);
         Ok(())
     }
@@ -151,7 +438,13 @@ impl OutputConverter {
         out_bytes: &mut Vec<u8>,
     ) -> Result<usize, Reason> {
         let in_frames = self.input_format.frames_in(in_bytes.len())?;
-        let out_ch = usize::from(self.config.target_format.channels());
+        if in_frames > self.max_frames_per_block {
+            return Err(Reason::Capacity(CapacityError::ExceedsByteCeiling));
+        }
+        if in_frames == 0 {
+            out_bytes.clear();
+            return Ok(0);
+        }
 
         self.decode_scratch.clear();
         decode_samples_sanitized(
@@ -179,27 +472,135 @@ impl OutputConverter {
                 }
             }
         }
+        self.finish_mapped_into(in_frames, out_bytes)
+    }
+
+    /// Convert interleaved `f32` samples matching `input_format.channels()` directly into `out_bytes`
+    /// without an intermediate `f32 -> u8 -> f32` byte serialization round-trip.
+    pub fn convert_f32_into(
+        &mut self,
+        in_samples: &[f32],
+        out_bytes: &mut Vec<u8>,
+    ) -> Result<usize, Reason> {
+        let in_ch = usize::from(self.input_format.channels());
+        if !in_samples.len().is_multiple_of(in_ch) {
+            return Err(Reason::IncompleteFrame);
+        }
+        let in_frames = in_samples.len() / in_ch;
+        if in_frames > self.max_frames_per_block {
+            return Err(Reason::Capacity(CapacityError::ExceedsByteCeiling));
+        }
+        if in_frames == 0 {
+            out_bytes.clear();
+            return Ok(0);
+        }
+
+        self.mapped_scratch.clear();
+        match self.mapping {
+            ChannelMappingKind::Identity => {
+                for &raw in in_samples {
+                    if raw.is_finite() {
+                        self.mapped_scratch.push(raw);
+                    } else {
+                        self.stats.nonfinite_samples =
+                            self.stats.nonfinite_samples.saturating_add(1);
+                        self.mapped_scratch.push(0.0);
+                    }
+                }
+            }
+            ChannelMappingKind::MonoToStereo => {
+                for &raw in in_samples {
+                    let clean = if raw.is_finite() {
+                        raw
+                    } else {
+                        self.stats.nonfinite_samples =
+                            self.stats.nonfinite_samples.saturating_add(1);
+                        0.0
+                    };
+                    self.mapped_scratch.push(clean);
+                    self.mapped_scratch.push(clean);
+                }
+            }
+            ChannelMappingKind::StereoToMono => {
+                for pair in in_samples.as_chunks::<2>().0 {
+                    let l = if pair[0].is_finite() {
+                        pair[0]
+                    } else {
+                        self.stats.nonfinite_samples =
+                            self.stats.nonfinite_samples.saturating_add(1);
+                        0.0
+                    };
+                    let r = if pair[1].is_finite() {
+                        pair[1]
+                    } else {
+                        self.stats.nonfinite_samples =
+                            self.stats.nonfinite_samples.saturating_add(1);
+                        0.0
+                    };
+                    self.mapped_scratch.push(0.5 * (l + r));
+                }
+            }
+        }
+        self.finish_mapped_into(in_frames, out_bytes)
+    }
+
+    fn finish_mapped_into(
+        &mut self,
+        in_frames: usize,
+        out_bytes: &mut Vec<u8>,
+    ) -> Result<usize, Reason> {
+        let out_ch = usize::from(self.config.target_format.channels());
         debug_assert_eq!(self.mapped_scratch.len(), in_frames * out_ch);
 
-        let in_rate = self.input_format.rate();
-        let out_rate = self.config.target_format.rate();
-        let out_frames = if in_rate == out_rate {
-            self.resampled_scratch.clear();
-            self.resampled_scratch
-                .extend_from_slice(&self.mapped_scratch);
-            in_frames
+        out_bytes.clear();
+        let out_frames = if self.resampler.is_resampled() {
+            let produced = self
+                .resampler
+                .process_into(&self.mapped_scratch, &mut self.resampled_scratch)?;
+            encode_samples_quantized(
+                &self.resampled_scratch,
+                self.config.target_format.sample(),
+                self.config.target_format.order(),
+                self.config.dither,
+                self.config.seed,
+                &mut self.sample_counter,
+                &mut self.stats.clipped_samples,
+                out_bytes,
+            );
+            produced
         } else {
-            resample_sinc_into(
+            encode_samples_quantized(
                 &self.mapped_scratch,
-                out_ch,
-                in_rate,
-                out_rate,
-                MAX_RESAMPLER_HALF_WING_TAPS,
-                &mut self.resampled_scratch,
-            )
+                self.config.target_format.sample(),
+                self.config.target_format.order(),
+                self.config.dither,
+                self.config.seed,
+                &mut self.sample_counter,
+                &mut self.stats.clipped_samples,
+                out_bytes,
+            );
+            in_frames
         };
 
+        self.stats.input_frames = self.stats.input_frames.saturating_add(in_frames as u64);
+        self.stats.output_frames = self.stats.output_frames.saturating_add(out_frames as u64);
+        self.stats.destination_writes = self.stats.destination_writes.saturating_add(1);
+        Ok(out_frames)
+    }
+
+    /// Flush the causal `32`-frame right wing of `PolyphaseResampler` once into `out_bytes`
+    /// and reset filter history cleanly for subsequent active segments (`0` heap allocations).
+    pub fn flush_tail_into(&mut self, out_bytes: &mut Vec<u8>) -> Result<usize, Reason> {
         out_bytes.clear();
+        if !self.resampler.has_unflushed_tail() {
+            return Ok(0);
+        }
+        let produced = self
+            .resampler
+            .flush_tail_into(&mut self.resampled_scratch)?;
+        if produced == 0 {
+            return Ok(0);
+        }
         encode_samples_quantized(
             &self.resampled_scratch,
             self.config.target_format.sample(),
@@ -210,11 +611,9 @@ impl OutputConverter {
             &mut self.stats.clipped_samples,
             out_bytes,
         );
-
-        self.stats.input_frames = self.stats.input_frames.saturating_add(in_frames as u64);
-        self.stats.output_frames = self.stats.output_frames.saturating_add(out_frames as u64);
+        self.stats.output_frames = self.stats.output_frames.saturating_add(produced as u64);
         self.stats.destination_writes = self.stats.destination_writes.saturating_add(1);
-        Ok(out_frames)
+        Ok(produced)
     }
 }
 
@@ -389,14 +788,9 @@ pub struct InputNormalizer {
     working_format: Format,
     mapping: ChannelMappingKind,
     identity_bypass: bool,
-    step_p: u64,
-    step_q: u64,
-    phase_num: u64,
-    cursor_in: usize,
-    polyphase_table: Vec<[f32; INPUT_NORMALIZER_TAPS]>,
+    resampler: PolyphaseResampler,
     decode_scratch: Vec<f32>,
     mapped_scratch: Vec<f32>,
-    history: Vec<f32>,
     stats: ConversionStats,
 }
 
@@ -417,51 +811,32 @@ impl InputNormalizer {
 
         let in_ch = usize::from(input_format.channels());
         let out_ch = usize::from(working_format.channels());
-        let g = gcd_u64(
-            u64::from(input_format.rate()),
-            u64::from(working_format.rate()),
-        );
-        let step_p = u64::from(input_format.rate()) / g;
-        let step_q = u64::from(working_format.rate()) / g;
-        let lead_zeros = INPUT_NORMALIZER_HALF_WING_TAPS - 1;
-        let is_resampled = input_format.rate() != working_format.rate();
-        let polyphase_table =
-            build_polyphase_sinc_table(input_format.rate(), working_format.rate());
+        let resampler = PolyphaseResampler::new(
+            input_format.rate(),
+            working_format.rate(),
+            out_ch,
+            max_input_frames_per_call,
+        )?;
 
-        let (decode_cap, mapped_cap, history_cap) = if identity_bypass {
-            (0, 0, 0)
-        } else if !is_resampled {
-            (
-                max_input_frames_per_call * in_ch,
-                max_input_frames_per_call * out_ch,
-                0,
-            )
+        let (decode_cap, mapped_cap) = if identity_bypass {
+            (0, 0)
+        } else if !resampler.is_resampled() {
+            (max_input_frames_per_call * in_ch, 0)
         } else {
             (
                 max_input_frames_per_call * in_ch,
                 max_input_frames_per_call * out_ch,
-                (INPUT_NORMALIZER_TAPS + max_input_frames_per_call + 64) * out_ch,
             )
         };
-
-        let mut history = Vec::with_capacity(history_cap);
-        if is_resampled {
-            history.resize(lead_zeros * out_ch, 0.0);
-        }
 
         Ok(Self {
             input_format,
             working_format,
             mapping,
             identity_bypass,
-            step_p,
-            step_q,
-            phase_num: 0,
-            cursor_in: lead_zeros,
-            polyphase_table,
+            resampler,
             decode_scratch: Vec::with_capacity(decode_cap),
             mapped_scratch: Vec::with_capacity(mapped_cap),
-            history,
             stats: ConversionStats::default(),
         })
     }
@@ -479,26 +854,20 @@ impl InputNormalizer {
     }
 
     pub fn is_resampled(&self) -> bool {
-        self.input_format.rate() != self.working_format.rate()
+        self.resampler.is_resampled()
+    }
+
+    #[inline]
+    pub fn has_unflushed_tail(&self) -> bool {
+        self.resampler.has_unflushed_tail()
     }
 
     pub fn group_delay_input_frames(&self) -> usize {
-        if self.is_resampled() {
-            INPUT_NORMALIZER_HALF_WING_TAPS
-        } else {
-            0
-        }
+        self.resampler.group_delay_input_frames()
     }
 
     pub fn max_output_frames(&self, max_input_frames: usize) -> usize {
-        if !self.is_resampled() {
-            max_input_frames
-        } else {
-            ((max_input_frames as u64)
-                .saturating_mul(u64::from(self.working_format.rate()))
-                .div_ceil(u64::from(self.input_format.rate())) as usize)
-                + 8
-        }
+        self.resampler.max_output_frames(max_input_frames)
     }
 
     pub fn stats(&self) -> ConversionStats {
@@ -506,14 +875,7 @@ impl InputNormalizer {
     }
 
     pub fn reset(&mut self) {
-        let out_ch = usize::from(self.working_format.channels());
-        let lead_zeros = INPUT_NORMALIZER_HALF_WING_TAPS - 1;
-        self.phase_num = 0;
-        self.cursor_in = lead_zeros;
-        self.history.clear();
-        if self.is_resampled() {
-            self.history.resize(lead_zeros * out_ch, 0.0);
-        }
+        self.resampler.reset();
         self.stats.reset_boundaries = self.stats.reset_boundaries.saturating_add(1);
     }
 
@@ -560,7 +922,6 @@ impl InputNormalizer {
             return Ok(in_frames);
         }
 
-        let out_ch = usize::from(self.working_format.channels());
         if in_frames * usize::from(self.input_format.channels()) > self.decode_scratch.capacity() {
             return Err(Reason::Capacity(CapacityError::ExceedsByteCeiling));
         }
@@ -615,50 +976,7 @@ impl InputNormalizer {
             }
         }
 
-        if self.history.len() + self.mapped_scratch.len() > self.history.capacity() {
-            return Err(Reason::Capacity(CapacityError::ExceedsByteCeiling));
-        }
-        self.history.extend_from_slice(&self.mapped_scratch);
-        let frames_in_buf = self.history.len() / out_ch;
-        let scale_num = self.step_q;
-        let table_steps = INPUT_NORMALIZER_POLYPHASE_STEPS as u128;
-        let mut produced_frames = 0usize;
-
-        while self.cursor_in + INPUT_NORMALIZER_HALF_WING_TAPS < frames_in_buf {
-            let scaled = u128::from(self.phase_num) * table_steps;
-            let idx0 = (scaled / u128::from(scale_num)) as usize;
-            let rem = (scaled % u128::from(scale_num)) as f64;
-            let frac = (rem / (scale_num as f64)) as f32;
-            let row0 = &self.polyphase_table[idx0];
-            let row1 = &self.polyphase_table[idx0 + 1];
-            let base_frame = self.cursor_in - (INPUT_NORMALIZER_HALF_WING_TAPS - 1);
-
-            for ch in 0..out_ch {
-                let mut acc = 0.0_f64;
-                for t_idx in 0..INPUT_NORMALIZER_TAPS {
-                    let w = row0[t_idx] + frac * (row1[t_idx] - row0[t_idx]);
-                    let s = self.history[(base_frame + t_idx) * out_ch + ch];
-                    acc += f64::from(s) * f64::from(w);
-                }
-                out_f32.push(acc as f32);
-            }
-            produced_frames += 1;
-
-            let next_num = self.phase_num + self.step_p;
-            self.cursor_in += (next_num / self.step_q) as usize;
-            self.phase_num = next_num % self.step_q;
-        }
-
-        let keep_lead = INPUT_NORMALIZER_HALF_WING_TAPS - 1;
-        let consumed = self.cursor_in.saturating_sub(keep_lead);
-        if consumed > 0 {
-            let total_samples = self.history.len();
-            let drop_samples = consumed * out_ch;
-            self.history.copy_within(drop_samples..total_samples, 0);
-            self.history.truncate(total_samples - drop_samples);
-            self.cursor_in -= consumed;
-        }
-
+        let produced_frames = self.resampler.process_into(&self.mapped_scratch, out_f32)?;
         self.stats.input_frames = self.stats.input_frames.saturating_add(in_frames as u64);
         self.stats.output_frames = self
             .stats
@@ -666,6 +984,21 @@ impl InputNormalizer {
             .saturating_add(produced_frames as u64);
         self.stats.destination_writes = self.stats.destination_writes.saturating_add(1);
         Ok(produced_frames)
+    }
+
+    /// Flush the causal `32`-frame right wing of `PolyphaseResampler` once into `out_f32`
+    /// and reset filter history cleanly for subsequent active bursts (`0` heap allocations).
+    pub fn flush_tail_into(&mut self, out_f32: &mut Vec<f32>) -> Result<usize, Reason> {
+        out_f32.clear();
+        if !self.resampler.has_unflushed_tail() {
+            return Ok(0);
+        }
+        let produced = self.resampler.flush_tail_into(out_f32)?;
+        if produced > 0 {
+            self.stats.output_frames = self.stats.output_frames.saturating_add(produced as u64);
+            self.stats.destination_writes = self.stats.destination_writes.saturating_add(1);
+        }
+        Ok(produced)
     }
 }
 
@@ -756,6 +1089,35 @@ impl FrameReblocker {
         Ok(true)
     }
 
+    /// Pop any remaining `< block_frames` buffered real frames into `out_samples`, zero-padding
+    /// `[buffered_samples .. block_frames * channels]` to `0.0` and clearing the ring.
+    /// Returns the number of real frames (`1..block_frames`) that were flushed, or `0` if empty.
+    pub fn flush_partial_into(&mut self, out_samples: &mut [f32]) -> Result<usize, Reason> {
+        let full_samples = self.block_frames * self.channels;
+        if out_samples.len() < full_samples {
+            return Err(Reason::IncompleteFrame);
+        }
+        if self.len_samples == 0 {
+            return Ok(0);
+        }
+        let copy_samples = self.len_samples.min(full_samples);
+        let cap = self.ring.len();
+        let first = copy_samples.min(cap - self.head);
+        out_samples[..first].copy_from_slice(&self.ring[self.head..self.head + first]);
+        if first < copy_samples {
+            let rem = copy_samples - first;
+            out_samples[first..copy_samples].copy_from_slice(&self.ring[..rem]);
+        }
+        out_samples[copy_samples..full_samples].fill(0.0);
+        let real_frames = copy_samples / self.channels;
+        self.head = (self.head + copy_samples) % cap;
+        self.len_samples -= copy_samples;
+        if self.len_samples == 0 {
+            self.head = 0;
+        }
+        Ok(real_frames)
+    }
+
     pub fn peek_into(&self, frame_offset: usize, out_samples: &mut [f32]) -> Result<bool, Reason> {
         if !out_samples.len().is_multiple_of(self.channels) {
             return Err(Reason::IncompleteFrame);
@@ -787,7 +1149,7 @@ impl FrameReblocker {
     }
 }
 
-fn decode_samples_sanitized(
+pub(crate) fn decode_samples_sanitized(
     in_bytes: &[u8],
     sample_type: SampleType,
     order: ByteOrder,
@@ -866,7 +1228,7 @@ fn decode_samples_sanitized(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn encode_samples_quantized(
+pub(crate) fn encode_samples_quantized(
     samples: &[f32],
     sample_type: SampleType,
     order: ByteOrder,
@@ -934,64 +1296,11 @@ fn encode_samples_quantized(
     }
 }
 
-fn resample_sinc_into(
-    input: &[f32],
-    channels: usize,
-    in_rate: u32,
-    out_rate: u32,
-    half_wing_taps: usize,
-    out: &mut Vec<f32>,
-) -> usize {
-    let in_frames = input.len() / channels;
-    let out_frames = ((in_frames as u64) * u64::from(out_rate) / u64::from(in_rate)) as usize;
-    out.clear();
-    let ratio = f64::from(out_rate) / f64::from(in_rate);
-    let cutoff = ratio.min(1.0) * 0.45;
-
-    for out_f in 0..out_frames {
-        let center = (out_f as f64) / ratio;
-        let base = center.floor() as isize;
-        for ch in 0..channels {
-            let mut acc = 0.0_f64;
-            let mut weight_sum = 0.0_f64;
-            for tap in -(half_wing_taps as isize)..=(half_wing_taps as isize) {
-                let src_f = base + tap;
-                let x = (src_f as f64) - center;
-                let window_pos = x / (half_wing_taps as f64);
-                if window_pos.abs() >= 1.0 {
-                    continue;
-                }
-                let w = 0.42
-                    + 0.5 * (std::f64::consts::PI * window_pos).cos()
-                    + 0.08 * (2.0 * std::f64::consts::PI * window_pos).cos();
-                let sinc_arg = 2.0 * cutoff * x;
-                let sinc = if sinc_arg.abs() < 1e-12 {
-                    1.0
-                } else {
-                    (std::f64::consts::PI * sinc_arg).sin() / (std::f64::consts::PI * sinc_arg)
-                };
-                let coeff = 2.0 * cutoff * sinc * w;
-                weight_sum += coeff;
-                if src_f >= 0 && (src_f as usize) < in_frames {
-                    let s = input[(src_f as usize) * channels + ch];
-                    if s.is_finite() {
-                        acc += f64::from(s) * coeff;
-                    }
-                }
-            }
-            if weight_sum.abs() > 1e-12 {
-                acc /= weight_sum;
-            }
-            out.push(acc as f32);
-        }
-    }
-    out_frames
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Arc;
+    use std::time::Instant;
 
     #[test]
     fn output_converter_quantizes_dithers_clamps_and_maps_layouts_with_zero_steady_allocations() {
@@ -1018,7 +1327,7 @@ mod tests {
             480,
         )
         .unwrap();
-        assert_eq!(conv.group_delay_input_frames(), 16);
+        assert_eq!(conv.group_delay_input_frames(), 32);
 
         let mut in_bytes = Vec::with_capacity(480 * 4);
         for i in 0..480 {
@@ -1036,8 +1345,8 @@ mod tests {
 
         let mut out_bytes = Vec::with_capacity(160 * 4);
         let frames = conv.convert_into(&in_bytes, &mut out_bytes).unwrap();
-        assert_eq!(frames, 160);
-        assert_eq!(out_bytes.len(), 160 * 4);
+        assert_eq!(frames, 150);
+        assert_eq!(out_bytes.len(), 150 * 4);
         assert_eq!(conv.stats().nonfinite_samples, 1);
 
         let measured = allocation_counter::measure(|| {
@@ -1047,6 +1356,197 @@ mod tests {
             }
         });
         assert_eq!(measured.count_total, 0);
+    }
+
+    #[test]
+    fn polyphase_output_converter_preserves_prime_chunk_seams_direct_f32_parity_and_speedup() {
+        fn legacy_stateless_sinc_reference(
+            input: &[f32],
+            channels: usize,
+            in_rate: u32,
+            out_rate: u32,
+            out: &mut Vec<f32>,
+        ) -> usize {
+            let half_wing_taps = 16isize;
+            let in_frames = input.len() / channels;
+            let out_frames =
+                ((in_frames as u64) * u64::from(out_rate) / u64::from(in_rate)) as usize;
+            out.clear();
+            let ratio = f64::from(out_rate) / f64::from(in_rate);
+            let cutoff = ratio.min(1.0) * 0.45;
+            for out_f in 0..out_frames {
+                let center = (out_f as f64) / ratio;
+                let base = center.floor() as isize;
+                for ch in 0..channels {
+                    let mut acc = 0.0_f64;
+                    let mut weight_sum = 0.0_f64;
+                    for tap in -half_wing_taps..=half_wing_taps {
+                        let src_f = base + tap;
+                        let x = (src_f as f64) - center;
+                        let window_pos = x / (half_wing_taps as f64);
+                        if window_pos.abs() >= 1.0 {
+                            continue;
+                        }
+                        let w = 0.42
+                            + 0.5 * (std::f64::consts::PI * window_pos).cos()
+                            + 0.08 * (2.0 * std::f64::consts::PI * window_pos).cos();
+                        let sinc_arg = 2.0 * cutoff * x;
+                        let sinc = if sinc_arg.abs() < 1e-12 {
+                            1.0
+                        } else {
+                            (std::f64::consts::PI * sinc_arg).sin()
+                                / (std::f64::consts::PI * sinc_arg)
+                        };
+                        let coeff = 2.0 * cutoff * sinc * w;
+                        weight_sum += coeff;
+                        if src_f >= 0 && (src_f as usize) < in_frames {
+                            acc += f64::from(input[(src_f as usize) * channels + ch]) * coeff;
+                        }
+                    }
+                    if weight_sum.abs() > 1e-12 {
+                        acc /= weight_sum;
+                    }
+                    out.push(acc as f32);
+                }
+            }
+            out_frames
+        }
+
+        let stereo_layout = Layout::Known(Arc::from([Channel::FrontLeft, Channel::FrontRight]));
+        let out_16k_f32 = Format::new(
+            SampleType::F32,
+            ByteOrder::Little,
+            16_000,
+            2,
+            stereo_layout.clone(),
+        )
+        .unwrap();
+
+        for &in_rate in &[48_000u32, 44_100u32] {
+            let in_fmt = Format::new(
+                SampleType::F32,
+                ByteOrder::Little,
+                in_rate,
+                2,
+                stereo_layout.clone(),
+            )
+            .unwrap();
+            let total_in_frames = (in_rate as usize) / 2;
+            let mut signal_f32 = Vec::with_capacity(total_in_frames * 2);
+            let mut signal_bytes = Vec::with_capacity(total_in_frames * 8);
+            for f in 0..total_in_frames {
+                let t = (f as f64) / f64::from(in_rate);
+                let l = (0.65 * (2.0 * std::f64::consts::PI * 997.0 * t).sin()) as f32;
+                let r = (0.45 * (2.0 * std::f64::consts::PI * 1_483.0 * t).cos()) as f32;
+                signal_f32.push(l);
+                signal_f32.push(r);
+                signal_bytes.extend_from_slice(&l.to_le_bytes());
+                signal_bytes.extend_from_slice(&r.to_le_bytes());
+            }
+
+            let cfg = OutputConverterConfig::new(out_16k_f32.clone(), DitherMode::None);
+            let mut single_conv =
+                OutputConverter::new(in_fmt.clone(), cfg.clone(), total_in_frames).unwrap();
+            let mut single_bytes = Vec::with_capacity(total_in_frames * 8);
+            let single_frames = single_conv
+                .convert_f32_into(&signal_f32, &mut single_bytes)
+                .unwrap();
+            assert!(single_frames > 7_900);
+
+            let mut chunk_f32_conv =
+                OutputConverter::new(in_fmt.clone(), cfg.clone(), 480).unwrap();
+            let mut chunk_byte_conv = OutputConverter::new(in_fmt, cfg, 480).unwrap();
+            let mut tmp_f32_bytes = Vec::with_capacity(480 * 8);
+            let mut tmp_raw_bytes = Vec::with_capacity(480 * 8);
+            let mut all_chunk_bytes = Vec::with_capacity(single_bytes.len());
+            let mut cursor = 0usize;
+            for &step in [73usize, 137, 480].iter().cycle() {
+                if cursor >= total_in_frames {
+                    break;
+                }
+                let take = step.min(total_in_frames - cursor);
+                let f1 = chunk_f32_conv
+                    .convert_f32_into(
+                        &signal_f32[cursor * 2..(cursor + take) * 2],
+                        &mut tmp_f32_bytes,
+                    )
+                    .unwrap();
+                let f2 = chunk_byte_conv
+                    .convert_into(
+                        &signal_bytes[cursor * 8..(cursor + take) * 8],
+                        &mut tmp_raw_bytes,
+                    )
+                    .unwrap();
+                assert_eq!(f1, f2);
+                assert_eq!(tmp_f32_bytes, tmp_raw_bytes);
+                all_chunk_bytes.extend_from_slice(&tmp_f32_bytes);
+                cursor += take;
+            }
+
+            assert_eq!(all_chunk_bytes.len(), single_bytes.len());
+            let max_diff = single_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(all_chunk_bytes.as_chunks::<4>().0.iter())
+                .map(|(a, b)| (f32::from_le_bytes(*a) - f32::from_le_bytes(*b)).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff <= 1e-5,
+                "seam error {max_diff} exceeded 1e-5 for {in_rate} -> 16000"
+            );
+        }
+
+        // Zero-allocation + CPU speedup check vs legacy per-sample sin/cos evaluation.
+        let in_48k =
+            Format::new(SampleType::F32, ByteOrder::Little, 48_000, 2, stereo_layout).unwrap();
+        let out_16k_i16 = Format::new(
+            SampleType::I16,
+            ByteOrder::Little,
+            16_000,
+            2,
+            Layout::Known(Arc::from([Channel::FrontLeft, Channel::FrontRight])),
+        )
+        .unwrap();
+        let mut block_f32 = Vec::with_capacity(480 * 2);
+        for i in 0..480 {
+            let s = 0.5 * (2.0 * std::f32::consts::PI * 1000.0 * (i as f32) / 48_000.0).sin();
+            block_f32.push(s);
+            block_f32.push(-s);
+        }
+        let mut conv = OutputConverter::new(
+            in_48k,
+            OutputConverterConfig::new(out_16k_i16, DitherMode::Tpdf),
+            480,
+        )
+        .unwrap();
+        let mut out_bytes = Vec::with_capacity(160 * 4);
+        let _ = conv.convert_f32_into(&block_f32, &mut out_bytes).unwrap();
+
+        let t_poly_start = Instant::now();
+        let allocs = allocation_counter::measure(|| {
+            for _ in 0..1_000 {
+                let produced = conv.convert_f32_into(&block_f32, &mut out_bytes).unwrap();
+                assert_eq!(produced, 160);
+            }
+        });
+        let poly_ns = t_poly_start.elapsed().as_nanos().max(1);
+        assert_eq!(allocs.count_total, 0);
+
+        let mut legacy_out = Vec::with_capacity(160 * 2);
+        let _ = legacy_stateless_sinc_reference(&block_f32, 2, 48_000, 16_000, &mut legacy_out);
+        let t_legacy_start = Instant::now();
+        for _ in 0..200 {
+            let produced =
+                legacy_stateless_sinc_reference(&block_f32, 2, 48_000, 16_000, &mut legacy_out);
+            assert_eq!(produced, 160);
+        }
+        let legacy_scaled_ns = t_legacy_start.elapsed().as_nanos().saturating_mul(5);
+        let speedup = (legacy_scaled_ns as f64) / (poly_ns as f64);
+        assert!(
+            speedup >= 5.0,
+            "expected >= 5x CPU speedup over stateless sin/cos resampler, observed {speedup:.2}x (poly={poly_ns}ns, legacy_est={legacy_scaled_ns}ns)"
+        );
     }
 
     #[test]
@@ -1208,5 +1708,182 @@ mod tests {
             }
         });
         assert_eq!(allocs.count_total, 0);
+    }
+
+    #[test]
+    fn causal_tail_flush_and_reblocker_partial_flush_preserve_completeness_with_zero_allocations() {
+        use crate::schema::{
+            DEFAULT_IDLE_GRACE_NS, MAX_IDLE_GRACE_NS, MIN_IDLE_GRACE_NS, MixerConfig,
+        };
+
+        let def_cfg = MixerConfig::default();
+        assert_eq!(def_cfg.idle_grace_ns, DEFAULT_IDLE_GRACE_NS);
+        assert!(def_cfg.validate().is_ok());
+        assert!(
+            MixerConfig {
+                idle_grace_ns: MIN_IDLE_GRACE_NS - 1,
+                ..def_cfg
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            MixerConfig {
+                idle_grace_ns: MAX_IDLE_GRACE_NS + 1,
+                ..def_cfg
+            }
+            .validate()
+            .is_err()
+        );
+
+        let stereo = Layout::Known(Arc::from([Channel::FrontLeft, Channel::FrontRight]));
+        let out_16k = Format::new(
+            SampleType::F32,
+            ByteOrder::Little,
+            16_000,
+            2,
+            stereo.clone(),
+        )
+        .unwrap();
+
+        for &(in_rate, block_in, num_blocks, expected_total_out) in &[
+            (48_000u32, 480usize, 3usize, 480usize),
+            (44_100u32, 441usize, 4usize, 640usize),
+        ] {
+            let in_fmt = Format::new(
+                SampleType::F32,
+                ByteOrder::Little,
+                in_rate,
+                2,
+                stereo.clone(),
+            )
+            .unwrap();
+            let total_in = block_in * num_blocks;
+            let mut sig = Vec::with_capacity((total_in + POLYPHASE_RESAMPLER_HALF_WING_TAPS) * 2);
+            for f in 0..total_in {
+                let t = (f as f64) / f64::from(in_rate);
+                sig.push((0.7 * (2.0 * std::f64::consts::PI * 880.0 * t).sin()) as f32);
+                sig.push((0.5 * (2.0 * std::f64::consts::PI * 1_320.0 * t).cos()) as f32);
+            }
+
+            let cfg = OutputConverterConfig::new(out_16k.clone(), DitherMode::None);
+            let mut ref_conv =
+                OutputConverter::new(in_fmt.clone(), cfg.clone(), total_in + 64).unwrap();
+            let mut sig_with_wing = sig.clone();
+            sig_with_wing.resize((total_in + POLYPHASE_RESAMPLER_HALF_WING_TAPS) * 2, 0.0);
+            let mut ref_bytes = Vec::with_capacity(expected_total_out * 8);
+            let ref_frames = ref_conv
+                .convert_f32_into(&sig_with_wing, &mut ref_bytes)
+                .unwrap();
+            assert_eq!(ref_frames, expected_total_out);
+
+            let mut conv = OutputConverter::new(in_fmt.clone(), cfg, block_in).unwrap();
+            assert!(!conv.has_unflushed_tail());
+            let mut out_bytes = Vec::with_capacity(block_in * 8);
+            assert_eq!(conv.flush_tail_into(&mut out_bytes).unwrap(), 0);
+
+            let mut collected = Vec::with_capacity(expected_total_out * 8);
+            let mut pre_flush_frames = 0usize;
+            for b in 0..num_blocks {
+                let f = conv
+                    .convert_f32_into(
+                        &sig[b * block_in * 2..(b + 1) * block_in * 2],
+                        &mut out_bytes,
+                    )
+                    .unwrap();
+                pre_flush_frames += f;
+                collected.extend_from_slice(&out_bytes);
+            }
+            assert!(conv.has_unflushed_tail());
+            assert!(pre_flush_frames < expected_total_out);
+
+            let tail_frames = conv.flush_tail_into(&mut out_bytes).unwrap();
+            assert!(tail_frames > 0);
+            assert!(!conv.has_unflushed_tail());
+            assert_eq!(pre_flush_frames + tail_frames, expected_total_out);
+            collected.extend_from_slice(&out_bytes);
+            assert_eq!(collected.len(), ref_bytes.len());
+
+            // Idempotent second flush produces 0 frames.
+            assert_eq!(conv.flush_tail_into(&mut out_bytes).unwrap(), 0);
+
+            let max_diff = ref_bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(collected.as_chunks::<4>().0.iter())
+                .map(|(a, b)| (f32::from_le_bytes(*a) - f32::from_le_bytes(*b)).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff <= 1e-5,
+                "tail flush mismatch {max_diff} on {in_rate}"
+            );
+
+            // Resuming after flush_tail_into matches a brand-new converter (0 zero-wing shift)
+            // and runs with 0 heap allocations.
+            let mut resumed_bytes = Vec::with_capacity(expected_total_out * 8);
+            let flush_allocs = allocation_counter::measure(|| {
+                for b in 0..num_blocks {
+                    let _ = conv
+                        .convert_f32_into(
+                            &sig[b * block_in * 2..(b + 1) * block_in * 2],
+                            &mut out_bytes,
+                        )
+                        .unwrap();
+                    resumed_bytes.extend_from_slice(&out_bytes);
+                }
+                let tf = conv.flush_tail_into(&mut out_bytes).unwrap();
+                assert_eq!(tf, tail_frames);
+                resumed_bytes.extend_from_slice(&out_bytes);
+            });
+            assert_eq!(flush_allocs.count_total, 0);
+            assert_eq!(resumed_bytes, collected);
+        }
+
+        // InputNormalizer::flush_tail_into + FrameReblocker::flush_partial_into (including wraparound).
+        let mono_16k_i16 = Format::new(
+            SampleType::I16,
+            ByteOrder::Little,
+            16_000,
+            1,
+            Layout::Known(Arc::from([Channel::Mono])),
+        )
+        .unwrap();
+        let stereo_48k =
+            Format::new(SampleType::F32, ByteOrder::Little, 48_000, 2, stereo).unwrap();
+        let mut norm = InputNormalizer::new(mono_16k_i16, stereo_48k, 480).unwrap();
+        let mut raw_160 = Vec::with_capacity(160 * 2);
+        for _ in 0..160 {
+            raw_160.extend_from_slice(&16_384_i16.to_le_bytes());
+        }
+        let mut norm_out = Vec::with_capacity(600 * 2);
+        let f_pre = norm.normalize_into(&raw_160, &mut norm_out).unwrap();
+        assert_eq!(f_pre, (160 - 32) * 3);
+        assert!(norm.has_unflushed_tail());
+        let f_tail = norm.flush_tail_into(&mut norm_out).unwrap();
+        assert_eq!(f_pre + f_tail, 480);
+        assert!(!norm.has_unflushed_tail());
+        assert_eq!(norm.flush_tail_into(&mut norm_out).unwrap(), 0);
+
+        let mut reb = FrameReblocker::new(2, 480, 960).unwrap();
+        let mut blk = vec![1.0_f32; 480 * 2];
+        // Advance ring head to exercise wraparound on partial flush.
+        reb.push_samples(&vec![0.25_f32; 700 * 2]).unwrap();
+        assert!(reb.pop_block_into(&mut blk).unwrap());
+        assert_eq!(reb.buffered_frames(), 220);
+        reb.push_samples(&vec![0.5_f32; 300 * 2]).unwrap();
+        assert!(reb.pop_block_into(&mut blk).unwrap());
+        assert_eq!(reb.buffered_frames(), 40);
+
+        let partial_allocs = allocation_counter::measure(|| {
+            let real = reb.flush_partial_into(&mut blk).unwrap();
+            assert_eq!(real, 40);
+        });
+        assert_eq!(partial_allocs.count_total, 0);
+        assert_eq!(reb.buffered_frames(), 0);
+        assert!((blk[0] - 0.5).abs() <= 1e-6);
+        assert!((blk[39 * 2 + 1] - 0.5).abs() <= 1e-6);
+        assert!(blk[40 * 2..].iter().all(|&s| s == 0.0));
+        assert_eq!(reb.flush_partial_into(&mut blk).unwrap(), 0);
     }
 }

@@ -125,6 +125,11 @@ impl AggregateManagerBudgets {
     }
 }
 
+pub const DEFAULT_IDLE_GRACE_NS: u64 = 30_000_000;
+pub const MIN_IDLE_GRACE_NS: u64 = 5_000_000;
+pub const MAX_IDLE_GRACE_NS: u64 = 500_000_000;
+pub const MAX_IDLE_BURST_CREDIT_NS: u64 = 60_000_000;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MixerConfig {
     pub alignment_window_ns: u64,
@@ -137,6 +142,7 @@ pub struct MixerConfig {
     pub drift_hold_ns: u64,
     pub drift_crossfade_frames: usize,
     pub silence_on_idle: bool,
+    pub idle_grace_ns: u64,
     pub on_input_failure: OnInputFailure,
 }
 
@@ -153,6 +159,7 @@ impl Default for MixerConfig {
             drift_hold_ns: 500_000_000,
             drift_crossfade_frames: 64,
             silence_on_idle: false,
+            idle_grace_ns: DEFAULT_IDLE_GRACE_NS,
             on_input_failure: OnInputFailure::Degrade,
         }
     }
@@ -167,6 +174,7 @@ impl MixerConfig {
             || !(1_000_000..=50_000_000).contains(&self.drift_threshold_ns)
             || self.drift_hysteresis_ns >= self.drift_threshold_ns
             || self.drift_crossfade_frames > 256
+            || !(MIN_IDLE_GRACE_NS..=MAX_IDLE_GRACE_NS).contains(&self.idle_grace_ns)
         {
             return Err(PlanError::InvalidTarget);
         }

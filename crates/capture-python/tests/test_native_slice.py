@@ -338,7 +338,8 @@ class TestMinimalPythonSlice(unittest.TestCase):
         req_single = cspa.request(t_proc, output_converter=conv, budgets=budgets)
         plan_single = req_single.inspect_for_os(cspa.PlatformOs.WINDOWS)
         self.assertTrue(plan_single.uses_output_converter)
-        self.assertIs(plan_single.combine_resolution, cspa.CombineResolutionKind.CSPA_MIXER)
+        self.assertFalse(plan_single.uses_software_mixer)
+        self.assertIs(plan_single.combine_resolution, cspa.CombineResolutionKind.PASS_THROUGH)
         self.assertIs(plan_single.overlap_semantics, cspa.OverlapSemantics.SINGLE_TARGET)
 
         req_dup = cspa.request([t_proc, t_proc, t_app], on_input_failure="degrade")
@@ -640,13 +641,17 @@ class TestMinimalPythonSlice(unittest.TestCase):
             ticks = []
 
             async def loop_ticker():
-                for _ in range(5):
-                    await asyncio.sleep(0.005)
+                for _ in range(6):
+                    await asyncio.sleep(0.006)
                     ticks.append(1)
 
             ticker_task = asyncio.create_task(loop_ticker())
-            read_task = asyncio.create_task(mgr.read_async(64, 500, None))
-            await asyncio.sleep(0.015)
+            read_task = asyncio.create_task(mgr.read_async(64, 5000, None))
+            await asyncio.sleep(0.030)
+
+            # Single-wait invariant: while parked idle in read_async(timeout_ms=5000),
+            # zero 5ms poll slices fire (park_wakeups == 0 while still parked).
+            self.assertEqual(cspa._synthetic_park_wakeups(mgr), 0)
 
             self.assertEqual(mgr.active_reader_count, 1)
             with self.assertRaises(RuntimeError):
@@ -656,10 +661,27 @@ class TestMinimalPythonSlice(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 await mgr.read_async(64, 0, None)
 
+            t_cancel0 = time.perf_counter()
             read_task.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await read_task
+            cancel_ms = (time.perf_counter() - t_cancel0) * 1000.0
+            self.assertLess(cancel_ms, 10.0, f"read_async task.cancel() took {cancel_ms:.2f} ms")
+            self.assertLessEqual(cspa._synthetic_park_wakeups(mgr), 1)
             self.assertEqual(mgr.active_reader_count, 0)
+
+            # Explicit caller Cancellation token also wakes read_async(timeout_ms=5000) in < 10 ms.
+            tok = cspa.Cancellation()
+            tok_task = asyncio.create_task(mgr.read_async(64, 5000, tok))
+            await asyncio.sleep(0.015)
+            wakeups_before = cspa._synthetic_park_wakeups(mgr)
+            t_tok0 = time.perf_counter()
+            tok.cancel()
+            tok_out = await tok_task
+            tok_ms = (time.perf_counter() - t_tok0) * 1000.0
+            self.assertIs(tok_out.reason, cspa.PartialReason.CANCELLED)
+            self.assertLess(tok_ms, 10.0, f"read_async Cancellation.cancel() took {tok_ms:.2f} ms")
+            self.assertLessEqual(cspa._synthetic_park_wakeups(mgr) - wakeups_before, 1)
 
             await ticker_task
             self.assertGreaterEqual(len(ticks), 3)
@@ -732,6 +754,16 @@ class TestMinimalPythonSlice(unittest.TestCase):
         mv.release()
         mgr.stop(cspa.StopMode.ABORT)
         self.assertTrue(mgr.wait_cleanup())
+
+        # Long-timeout (5000 ms) idle callback stops in < 10 ms on stop_callback() and __exit__.
+        mgr_idle_cb = cspa._synthetic_waiting_demo()
+        mgr_idle_cb.start_callback(lambda _out: None, frames=64, timeout_ms=5000)
+        time.sleep(0.015)
+        t_cb_stop = time.perf_counter()
+        mgr_idle_cb.stop_callback()
+        cb_stop_ms = (time.perf_counter() - t_cb_stop) * 1000.0
+        self.assertLess(cb_stop_ms, 10.0, f"stop_callback(timeout_ms=5000) took {cb_stop_ms:.2f} ms")
+        mgr_idle_cb.stop(cspa.StopMode.ABORT)
 
     def test_optional_numpy_views_packed_i24_and_no_numpy_fallback(self):
         cspa = self.cspa
@@ -875,6 +907,53 @@ class TestMinimalPythonSlice(unittest.TestCase):
         self.assertEqual(float(sd_indata[0, 1]), -1.0)
         mgr.stop(cspa.StopMode.ABORT)
 
+        # MixerConfig idle_grace_ns defaults, validation, __repr__, media-horizon jitter holdoff,
+        # causal 16kHz resampler tail flush (synthesized_silence=False), and StopMode.DRAIN EOF:
+        default_mc = cspa.MixerConfig()
+        self.assertEqual(default_mc.idle_grace_ns, 30_000_000)
+        self.assertIn("idle_grace_ns=30000000", repr(default_mc))
+        custom_mc = cspa.MixerConfig(silence_on_idle=True, idle_grace_ns=45_000_000)
+        self.assertEqual(custom_mc.idle_grace_ns, 45_000_000)
+        self.assertTrue(custom_mc.silence_on_idle)
+        for bad_grace in (0, 4_999_999, 500_000_001):
+            with self.assertRaises(ValueError):
+                cspa.MixerConfig(idle_grace_ns=bad_grace)
+
+        mgr_tail = cspa._synthetic_mixed_demo(
+            sample_format="f32",
+            silence_on_idle=True,
+            idle_grace_ns=15_000_000,
+            converter_rate_hz=16000,
+            active_batches=3,
+        )
+        real_frames = 0
+        for _ in range(3):
+            r_act = mgr_tail.read(160, 50, None)
+            self.assertGreater(r_act.frames, 0)
+            self.assertFalse(r_act.mixed_metadata.synthesized_silence)
+            real_frames += r_act.frames
+
+        # Inside media horizon + 15ms grace: zero-timeout poll returns WOULD_BLOCK (0 false silence)
+        r_wb = mgr_tail.read(160, 0, None)
+        self.assertIs(r_wb.reason, cspa.PartialReason.WOULD_BLOCK)
+
+        # Once horizon + 15ms elapses, OutputConverter flushes its 32-frame right wing FIRST
+        # with synthesized_silence=False (completing all 3 * 160 = 480 frames), then emits pure silence!
+        r_flushed = mgr_tail.read(160, 80, None)
+        self.assertGreater(r_flushed.frames, 0)
+        self.assertFalse(r_flushed.mixed_metadata.synthesized_silence)
+        self.assertEqual(real_frames + r_flushed.frames, 480)
+
+        r_sil = mgr_tail.read(160, 80, None)
+        self.assertEqual(r_sil.frames, 160)
+        self.assertTrue(r_sil.mixed_metadata.synthesized_silence)
+        self.assertEqual(bytes(memoryview(r_sil.blocks[0])), b"\x00" * (160 * 2 * 4))
+
+        mgr_tail.stop(cspa.StopMode.DRAIN)
+        r_eof = mgr_tail.read(160, 50, None)
+        self.assertIs(r_eof.reason, cspa.PartialReason.EOF)
+        self.assertTrue(mgr_tail.wait_cleanup())
+
     def test_cli_main_diagnostics_tables_and_module_entrypoint(self):
         import importlib.util
         import re
@@ -961,7 +1040,7 @@ class TestMinimalPythonSlice(unittest.TestCase):
                     self.default_input_device_id = def_in
 
             class _FakeMod:
-                __version__ = "1.3.1"
+                __version__ = "1.4.0"
                 DiscoveryDedupe = cspa.DiscoveryDedupe
                 DiscoveryOrder = cspa.DiscoveryOrder
 
@@ -1001,6 +1080,10 @@ class TestMinimalPythonSlice(unittest.TestCase):
             self.assertIn("Firefox", multi_out)
             self.assertIn("default", multi_out)
             self.assertIn("Backend: pulseaudio (secondary) · 0 CaptureTargets — unavailable (pulseaudio daemon offline)", multi_out)
+
+            multi_ascii = cli_mod.render_diagnostics(_FakeMod, color=False, unicode_box=False, width=100)
+            multi_ascii.encode("ascii")
+            self.assertIn("0 CaptureTargets -- unavailable (pulseaudio daemon offline)", multi_ascii)
 
             env = dict(os.environ)
             env["PYTHONPATH"] = td + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")

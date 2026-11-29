@@ -183,6 +183,7 @@ pub struct App {
     pub converter_sample: SampleType,
     pub converter_dither: DitherMode,
     pub silence_on_idle: bool,
+    pub idle_grace_ms: u64,
     pub overflow_policy: Overflow,
     pub synthetic_mode: bool,
     pub live_monitor_enabled: bool,
@@ -204,6 +205,8 @@ pub struct App {
     pub live_format: Format,
     pub live_metadata: MixedBlockMetadata,
     pub live_inputs: Vec<InputTelemetryRow>,
+    ui_telemetry_slot: LiveCaptureTelemetry,
+    playback_vis_scratch: Vec<f32>,
 
     pub vis_mode: VisMode,
     pub spectroscope: SpectroscopeAnalyzer,
@@ -226,6 +229,10 @@ impl Default for App {
 
 impl App {
     pub fn new() -> Self {
+        Self::new_with_monitor(true)
+    }
+
+    fn new_with_monitor(live_monitor_enabled: bool) -> Self {
         let default_fmt = default_stereo_f32_format();
 
         let initial_staged = vec![StagedSource {
@@ -249,9 +256,10 @@ impl App {
             converter_sample: SampleType::F32,
             converter_dither: DitherMode::Tpdf,
             silence_on_idle: true,
+            idle_grace_ms: 30,
             overflow_policy: Overflow::DropOldest,
             synthetic_mode: false,
-            live_monitor_enabled: true,
+            live_monitor_enabled,
             current_plan: Err("Initializing...".to_owned()),
             permission_report: Err("Initializing...".to_owned()),
             permission_report_overridden: false,
@@ -265,9 +273,11 @@ impl App {
             live_frames: 0,
             live_bytes: 0,
             live_segments: 1,
-            live_format: default_fmt,
+            live_format: default_fmt.clone(),
             live_metadata: MixedBlockMetadata::default(),
-            live_inputs: Vec::new(),
+            live_inputs: Vec::with_capacity(16),
+            ui_telemetry_slot: LiveCaptureTelemetry::preallocated(default_fmt),
+            playback_vis_scratch: Vec::with_capacity(4096),
             vis_mode: VisMode::FftSpectrum,
             spectroscope: SpectroscopeAnalyzer::new(48_000),
             takes: Vec::new(),
@@ -281,7 +291,9 @@ impl App {
             last_discovery_poll: Instant::now(),
         };
         app.recompute_plan();
-        app.sync_worker_monitor();
+        if live_monitor_enabled {
+            app.sync_worker_monitor();
+        }
         app
     }
 
@@ -333,6 +345,7 @@ impl App {
         }
         let mixer_cfg = MixerConfig {
             silence_on_idle: self.silence_on_idle,
+            idle_grace_ns: self.idle_grace_ms.saturating_mul(1_000_000),
             ..MixerConfig::default()
         };
         let mut req = CaptureRequest::new(targets)
@@ -589,9 +602,6 @@ impl App {
 
         while let Some(evt) = self.worker.try_recv() {
             match evt {
-                WorkerEvent::Telemetry(tel) => {
-                    self.apply_live_telemetry(tel, &mut received_audio);
-                }
                 WorkerEvent::SessionOpened => {
                     self.refresh_permissions();
                 }
@@ -632,6 +642,10 @@ impl App {
             }
         }
 
+        while self.worker.pop_telemetry_into(&mut self.ui_telemetry_slot) {
+            self.apply_live_telemetry_slot(&mut received_audio);
+        }
+
         while let Some(outcome) = self.permission_runner.try_recv() {
             self.apply_permission_job_outcome(outcome);
         }
@@ -646,17 +660,20 @@ impl App {
             self.error_banner = Some(play_err);
         }
         if self.playback_status.active && !self.playback_status.paused {
-            let mut play_vis = Vec::new();
-            self.playback.drain_visual_samples(&mut play_vis);
-            if !play_vis.is_empty() {
+            self.playback_vis_scratch.clear();
+            self.playback
+                .drain_visual_samples(&mut self.playback_vis_scratch);
+            if !self.playback_vis_scratch.is_empty() {
                 self.spectroscope
                     .set_sample_rate(self.playback_status.sample_rate);
-                self.spectroscope.push_stereo_samples(&play_vis);
+                self.spectroscope.ingest_samples(&self.playback_vis_scratch);
                 received_audio = true;
             }
         }
 
-        if !received_audio {
+        if received_audio {
+            let _ = self.spectroscope.compute_spectrum_if_needed(self.vis_mode);
+        } else {
             self.spectroscope.decay_idle();
         }
 
@@ -666,16 +683,21 @@ impl App {
         }
     }
 
-    fn apply_live_telemetry(&mut self, tel: LiveCaptureTelemetry, received_audio: &mut bool) {
-        self.live_frames = tel.total_frames;
-        self.live_bytes = tel.total_bytes;
-        self.live_segments = tel.segment_count;
-        self.live_format = tel.format.clone();
-        self.live_metadata = tel.metadata;
-        self.live_inputs = tel.input_rows;
-        if !tel.stereo_samples.is_empty() {
-            self.spectroscope.set_sample_rate(tel.format.rate());
-            self.spectroscope.push_stereo_samples(&tel.stereo_samples);
+    fn apply_live_telemetry_slot(&mut self, received_audio: &mut bool) {
+        self.live_frames = self.ui_telemetry_slot.total_frames;
+        self.live_bytes = self.ui_telemetry_slot.total_bytes;
+        self.live_segments = self.ui_telemetry_slot.segment_count;
+        self.live_format = self.ui_telemetry_slot.format.clone();
+        self.live_metadata = self.ui_telemetry_slot.metadata;
+        std::mem::swap(
+            &mut self.live_inputs,
+            &mut self.ui_telemetry_slot.input_rows,
+        );
+        if !self.ui_telemetry_slot.stereo_samples.is_empty() {
+            self.spectroscope
+                .set_sample_rate(self.ui_telemetry_slot.format.rate());
+            self.spectroscope
+                .ingest_samples(&self.ui_telemetry_slot.stereo_samples);
             *received_audio = true;
         }
     }
@@ -1004,6 +1026,16 @@ impl App {
                 self.silence_on_idle = !self.silence_on_idle;
                 self.on_sources_or_config_modified();
             }
+            ClickAction::CycleIdleGrace => {
+                self.silence_on_idle = true;
+                self.idle_grace_ms = match self.idle_grace_ms {
+                    15 => 30,
+                    30 => 60,
+                    60 => 120,
+                    _ => 15,
+                };
+                self.on_sources_or_config_modified();
+            }
             ClickAction::CycleOverflowPolicy => {
                 self.overflow_policy = match self.overflow_policy {
                     Overflow::DropOldest => Overflow::DropNewest,
@@ -1040,6 +1072,7 @@ impl App {
 
             ClickAction::SelectVisMode(mode) => {
                 self.vis_mode = mode;
+                let _ = self.spectroscope.compute_spectrum_if_needed(self.vis_mode);
             }
 
             ClickAction::ToggleRecordStop => {
@@ -1290,6 +1323,7 @@ impl App {
             KeyCode::Char('w') | KeyCode::Char('W') => self.save_selected_take_to_disk(),
             KeyCode::Char('v') | KeyCode::Char('V') => {
                 self.vis_mode = self.vis_mode.next();
+                let _ = self.spectroscope.compute_spectrum_if_needed(self.vis_mode);
             }
             KeyCode::Char('t') | KeyCode::Char('T') => {
                 self.handle_click_action(ClickAction::ToggleSyntheticSignal);
@@ -1854,5 +1888,58 @@ pub fn format_participation_badge(state: ParticipationState) -> &'static str {
         ParticipationState::Late => "LATE",
         ParticipationState::Exited => "EXITED",
         ParticipationState::Failed(_) => "FAILED",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn on_tick_200_chunk_burst_displays_newest_4_runs_single_fft_and_meets_sub_1ms_p99() {
+        let mut app = App::new_with_monitor(false);
+
+        let default_fmt = default_stereo_f32_format();
+        let mut incoming = LiveCaptureTelemetry::preallocated(default_fmt);
+        let summary: Arc<str> = Arc::from("BurstTest");
+
+        let mut tick_durations_us = Vec::with_capacity(64);
+        for round in 0..64usize {
+            let base_fft = app.spectroscope.fft_executions();
+            for i in 0..200usize {
+                let chunk_seq = round * 200 + i + 1;
+                incoming.total_frames = chunk_seq * 480;
+                incoming.total_bytes = chunk_seq * 480 * 8;
+                incoming.segment_count = 1;
+                incoming.active_targets_summary = summary.clone();
+                incoming.stereo_samples.clear();
+                let amp = ((chunk_seq % 64) as f32 + 1.0) / 128.0;
+                incoming.stereo_samples.resize(960, amp);
+                app.worker.push_telemetry_for_test(&mut incoming);
+            }
+
+            let t0 = Instant::now();
+            app.on_tick();
+            let dt_us = t0.elapsed().as_micros() as u64;
+            tick_durations_us.push(dt_us);
+
+            assert_eq!(
+                app.live_frames,
+                (round * 200 + 200) * 480,
+                "UI must display the newest chunk from the 200-chunk burst without stale lag"
+            );
+            assert!(
+                app.spectroscope.fft_executions() - base_fft <= 1,
+                "on_tick must execute at most 1 2048-pt FFT per tick"
+            );
+        }
+
+        tick_durations_us.sort_unstable();
+        let p99_idx = (tick_durations_us.len() * 99) / 100;
+        let p99_us = tick_durations_us[p99_idx];
+        assert!(
+            p99_us < 1_000,
+            "expected App::on_tick p99 < 1000 us under 200-chunk bursts, got {p99_us} us"
+        );
     }
 }

@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #define CSPA_EXPERIMENTAL_ABI_MAJOR 0u
-#define CSPA_EXPERIMENTAL_SCHEMA_REVISION 1u
+#define CSPA_EXPERIMENTAL_SCHEMA_REVISION 2u
 
 #define CSPA_DEVICE_ID_MAX_BYTES 256u
 #define CSPA_APP_ID_MAX_BYTES 128u
@@ -269,6 +269,7 @@ typedef struct cspa_mixer_config_record {
     uint64_t drift_threshold_ns;
     uint64_t drift_hysteresis_ns;
     uint64_t drift_hold_ns;
+    uint64_t idle_grace_ns;
 } cspa_mixer_config_record;
 
 typedef struct cspa_output_converter_record {

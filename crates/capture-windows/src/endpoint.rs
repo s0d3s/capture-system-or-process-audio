@@ -13,7 +13,7 @@ use crate::{
         },
         storage::Pool,
         stream_runtime::{
-            EndReason, ReadySignal, StartupCleanup, StreamReadContext, endpoint_clock_domain,
+            EndReason, ReadySignal, StreamReadContext, WorkerLifecycle, endpoint_clock_domain,
             poll_read_stream, poll_read_stream_into,
         },
         traits::{AudioStreamBackend, CapabilityError, OpenableStreamBackend, TimingRequirement},
@@ -22,11 +22,11 @@ use crate::{
 };
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
         mpsc,
     },
-    thread::{self, JoinHandle},
+    thread,
     time::{Duration, Instant},
 };
 use windows::{
@@ -716,7 +716,7 @@ pub struct PlatformStream {
     stop_flag: Arc<AtomicBool>,
     ready: Arc<ReadySignal>,
     ended: Arc<AtomicU32>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    lifecycle: WorkerLifecycle,
     _reservation: StorageReservation,
 }
 
@@ -724,6 +724,11 @@ impl PlatformStream {
     #[inline]
     pub fn native_format(&self) -> &NativeFormat {
         &self.native_format
+    }
+
+    #[inline]
+    pub(crate) fn ready_signal(&self) -> &Arc<ReadySignal> {
+        &self.ready
     }
 
     pub fn open(target: &CaptureTarget, policy: Overflow) -> Result<Self, CapabilityError> {
@@ -849,7 +854,7 @@ impl PlatformStream {
         policy: Overflow,
         budget: StorageBudget,
         startup_timeout: Duration,
-    ) -> Result<Self, (Option<StartupCleanup>, CapabilityError)> {
+    ) -> Result<Self, (Option<WorkerLifecycle>, CapabilityError)> {
         Self::open_internal(
             open_target,
             display_target,
@@ -867,9 +872,10 @@ impl PlatformStream {
         trace: Option<Arc<Trace>>,
         budget: Option<StorageBudget>,
         startup_timeout: Duration,
-    ) -> Result<Self, (Option<StartupCleanup>, CapabilityError)> {
+    ) -> Result<Self, (Option<WorkerLifecycle>, CapabilityError)> {
         let stop_event = Arc::new(Event::new(true).map_err(|err| (None, err))?);
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let (spawner, exit_guard) = WorkerLifecycle::prepare(stop_flag.clone());
         let ready = Arc::new(ReadySignal::new());
         let worker_stop_event = stop_event.clone();
         let worker_stop_flag = stop_flag.clone();
@@ -881,6 +887,7 @@ impl PlatformStream {
         let worker = thread::Builder::new()
             .name("wasapi-acquisition".into())
             .spawn(move || {
+                let _exit_guard = exit_guard;
                 let initialized = (|| -> Result<_, CapabilityError> {
                     let apartment = Apartment::new()?;
                     let scheduling = CaptureTask::new()?;
@@ -968,6 +975,7 @@ impl PlatformStream {
                 }
             })
             .map_err(|_| (None, CapabilityError::CapacityExceeded))?;
+        let lifecycle = spawner.bind(worker);
         match receiver.recv_timeout(startup_timeout) {
             Ok(Ok((native_format, reader, reservation))) => {
                 let control = reader.control_handle();
@@ -981,19 +989,18 @@ impl PlatformStream {
                     stop_flag,
                     ready,
                     ended,
-                    worker: Mutex::new(Some(worker)),
+                    lifecycle,
                     _reservation: reservation,
                 })
             }
             Ok(Err(error)) => {
-                let _ = worker.join();
+                let _ = lifecycle.wait(Duration::from_secs(5));
                 Err((None, error))
             }
             Err(_) => {
                 stop_flag.store(true, SeqCst);
                 let _ = stop_event.signal();
-                let cleanup = StartupCleanup::new(stop_flag, worker);
-                Err((Some(cleanup), CapabilityError::CleanupTimeout))
+                Err((Some(lifecycle), CapabilityError::CleanupTimeout))
             }
         }
     }
@@ -1073,7 +1080,9 @@ impl PlatformStream {
         let (mut producer, reader) =
             ordering::channel(pool, slot_count).map_err(|_| CapabilityError::CapacityExceeded)?;
         let control = reader.control_handle();
+        let (spawner, exit_guard) = WorkerLifecycle::prepare(stop_flag.clone());
         let worker = thread::spawn(move || {
+            let _exit_guard = exit_guard;
             let mut adapter = Packets::with_clock_domain(clock_domain, true);
             let mut pos = 0u64;
             for (bytes, frames, qpc_100ns) in packets_bytes {
@@ -1097,7 +1106,7 @@ impl PlatformStream {
                             break;
                         }
                         Offer::QueueDropped | Offer::PoolDropped => {
-                            thread::park_timeout(Duration::from_micros(500));
+                            thread::yield_now();
                         }
                         Offer::Failed(_) | Offer::Stopped => break,
                     }
@@ -1108,6 +1117,7 @@ impl PlatformStream {
             drop(producer);
             worker_ready.notify();
         });
+        let lifecycle = spawner.bind(worker);
         Ok(Self {
             native_format,
             trace: None,
@@ -1118,7 +1128,7 @@ impl PlatformStream {
             stop_flag,
             ready,
             ended,
-            worker: Mutex::new(Some(worker)),
+            lifecycle,
             _reservation: retained_reservation,
         })
     }
@@ -1183,20 +1193,16 @@ impl AudioStreamBackend for PlatformStream {
     }
 
     fn resources_done(&self) -> bool {
-        let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_some_and(JoinHandle::is_finished)
-            && guard.take().unwrap().join().is_err()
-        {
+        let done = self.lifecycle.is_complete();
+        if self.lifecycle.panicked() {
             self.control.fail(Failure::Backend);
         }
-        guard.is_none() && self.control.resources_done()
+        done && self.control.resources_done()
     }
 
     fn wait_cleanup(&self, timeout: Duration) -> bool {
-        let started = Instant::now();
-        while !self.resources_done() && started.elapsed() < timeout {
-            thread::park_timeout(Duration::from_millis(1));
-        }
+        let _ = self.stop_event.signal();
+        let _ = self.lifecycle.wait(timeout);
         self.resources_done()
     }
 }
@@ -1270,12 +1276,14 @@ mod drain_tests {
     fn startup_cleanup_preserves_worker_ownership_on_timeout() -> Result<(), CapabilityError> {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let worker_stop = stop_flag.clone();
+        let (spawner, exit_guard) = WorkerLifecycle::prepare(stop_flag);
         let worker = thread::spawn(move || {
+            let _exit = exit_guard;
             while !worker_stop.load(SeqCst) {
-                thread::park_timeout(Duration::from_millis(5));
+                thread::park();
             }
         });
-        let cleanup = StartupCleanup::new(stop_flag, worker);
+        let cleanup = spawner.bind(worker);
         assert!(!cleanup.is_complete());
         assert!(cleanup.wait(Duration::from_millis(500)));
         assert!(cleanup.is_complete());

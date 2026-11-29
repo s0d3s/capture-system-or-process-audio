@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "capture-system-or-process-audio"
-version = "1.3.1"
+version = "1.4.0"
 description = "Cross-platform system loopback, per-process/app, and microphone PCM audio capture & live mixer (Windows WASAPI, Linux PipeWire/PulseAudio, macOS Core Audio/ScreenCaptureKit)"
 readme = "README.md"
 license = "MIT OR Apache-2.0"

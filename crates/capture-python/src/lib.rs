@@ -731,6 +731,7 @@ impl PyDiscoveryService {
 )]
 pub struct PyAudioStream {
     inner: Arc<Mutex<AudioStream>>,
+    default_cancel: Cancellation,
     format: Format,
     cleanup_timeout: Duration,
     active_readers: Arc<AtomicUsize>,
@@ -782,9 +783,11 @@ impl PyAudioStream {
             policy,
         )
         .map_err(cap_err_to_py_err)?;
+        let default_cancel = stream.default_cancel();
         let format = (**stream.format()).clone();
         Ok(Self {
             inner: Arc::new(Mutex::new(stream)),
+            default_cancel,
             format,
             cleanup_timeout,
             active_readers: Arc::new(AtomicUsize::new(0)),
@@ -835,11 +838,19 @@ impl PyAudioStream {
         cancel: Option<&PyCancellation>,
     ) -> PyResult<PyReadOutcome> {
         let _claim = ReaderClaimGuard::acquire(&self.active_readers, &self.callback_active)?;
-        let cancel_tok = cancel.map_or_else(Cancellation::default, |c| c.inner.clone());
+        let default_cancel = self.default_cancel.clone();
+        let caller_cancel = cancel.map(|c| c.inner.clone());
         let timeout = Duration::from_millis(timeout_ms);
         let inner = self.inner.clone();
         let result = py
             .detach(move || -> Result<ReadResult, String> {
+                let (cancel_tok, _abort_guard) = match caller_cancel {
+                    Some(tok) => {
+                        let g = default_cancel.forward_to(&tok);
+                        (tok, g)
+                    }
+                    None => (default_cancel, None),
+                };
                 let mut guard = inner.lock().map_err(|_| "stream lock poisoned")?;
                 guard
                     .read_with_cancel(frames, timeout, cancel_tok)
@@ -862,12 +873,20 @@ impl PyAudioStream {
         let dst_obj = destination.0;
         let guard = WriteBufferGuard::acquire(&dst_obj)?;
         let dst_len = guard.len();
-        let cancel_tok = cancel.map_or_else(Cancellation::default, |c| c.inner.clone());
+        let default_cancel = self.default_cancel.clone();
+        let caller_cancel = cancel.map(|c| c.inner.clone());
         let timeout = Duration::from_millis(timeout_ms);
         let inner = self.inner.clone();
         let scratch = self.read_into_scratch.clone();
         let (copied_bytes, result) = py
             .detach(move || -> Result<(usize, ReadResult), String> {
+                let (cancel_tok, _abort_guard) = match caller_cancel {
+                    Some(tok) => {
+                        let g = default_cancel.forward_to(&tok);
+                        (tok, g)
+                    }
+                    None => (default_cancel, None),
+                };
                 let mut scratch_guard = scratch.lock().map_err(|_| "scratch lock poisoned")?;
                 if scratch_guard.len() < dst_len {
                     scratch_guard.resize(dst_len, 0);
@@ -909,6 +928,9 @@ impl PyAudioStream {
 
     #[pyo3(signature = (mode=PyStopMode(Stop::Drain)))]
     fn stop(&self, mode: PyStopMode) -> PyResult<()> {
+        if mode.0 == Stop::Abort {
+            self.default_cancel.cancel();
+        }
         self.inner
             .lock()
             .map_err(|_| to_py_err("stream lock poisoned"))?
@@ -1161,9 +1183,10 @@ impl PyCaptureRequest {
 enum ManagedBackend {
     Native {
         manager: Box<Mutex<CaptureManager>>,
+        abort_cancel: Cancellation,
         cleanup_timeout: Duration,
     },
-    SyntheticSegmented(Mutex<SyntheticSegmentedManager>),
+    SyntheticSegmented(SyntheticSegmentedManager),
     SyntheticMulti(Arc<PortableMultiState>),
 }
 
@@ -1184,7 +1207,12 @@ impl ManagedBackend {
     ) -> Result<BackendReadOutcome, String> {
         let timeout = Duration::from_millis(timeout_ms);
         match self {
-            Self::Native { manager, .. } => {
+            Self::Native {
+                manager,
+                abort_cancel,
+                ..
+            } => {
+                let _abort_guard = abort_cancel.forward_to(&cancel_tok);
                 let mut guard = manager.lock().map_err(|_| "manager lock poisoned")?;
                 let res = guard
                     .read_with_cancel(frames, timeout, cancel_tok)
@@ -1200,12 +1228,11 @@ impl ManagedBackend {
                 ))
             }
             Self::SyntheticSegmented(mgr) => {
-                let mut guard = mgr.lock().map_err(|_| "synthetic lock poisoned")?;
                 let (sess, seg, bkind, res) =
-                    guard.poll_read(None, frames, timeout_ms, cancel_tok)?;
+                    mgr.poll_read(None, frames, timeout_ms, cancel_tok)?;
                 Ok((sess, seg, bkind, None, res))
             }
-            Self::SyntheticMulti(state) => state.poll_read(None, frames, cancel_tok),
+            Self::SyntheticMulti(state) => state.poll_read(None, frames, timeout_ms, cancel_tok),
         }
     }
 
@@ -1218,7 +1245,12 @@ impl ManagedBackend {
     ) -> Result<(usize, BackendReadOutcome), String> {
         let timeout = Duration::from_millis(timeout_ms);
         match self {
-            Self::Native { manager, .. } => {
+            Self::Native {
+                manager,
+                abort_cancel,
+                ..
+            } => {
+                let _abort_guard = abort_cancel.forward_to(&cancel_tok);
                 let mut guard = manager.lock().map_err(|_| "manager lock poisoned")?;
                 let res = guard
                     .read_into_with_cancel(dst, frames, timeout, cancel_tok)
@@ -1239,15 +1271,14 @@ impl ManagedBackend {
             }
             Self::SyntheticSegmented(mgr) => {
                 let dst_len = dst.len();
-                let mut guard = mgr.lock().map_err(|_| "synthetic lock poisoned")?;
                 let (sess, seg, bkind, res) =
-                    guard.poll_read(Some(dst), frames, timeout_ms, cancel_tok)?;
+                    mgr.poll_read(Some(dst), frames, timeout_ms, cancel_tok)?;
                 let copied = (res.copies.bytes as usize).min(dst_len);
                 Ok((copied, (sess, seg, bkind, None, res)))
             }
             Self::SyntheticMulti(state) => {
                 let dst_len = dst.len();
-                let out = state.poll_read(Some(dst), frames, cancel_tok)?;
+                let out = state.poll_read(Some(dst), frames, timeout_ms, cancel_tok)?;
                 let copied = (out.4.copies.bytes as usize).min(dst_len);
                 Ok((copied, out))
             }
@@ -1256,7 +1287,14 @@ impl ManagedBackend {
 
     fn stop(&self, mode: Stop) -> Result<(), String> {
         match self {
-            Self::Native { manager, .. } => {
+            Self::Native {
+                manager,
+                abort_cancel,
+                ..
+            } => {
+                if mode == Stop::Abort {
+                    abort_cancel.cancel();
+                }
                 manager
                     .lock()
                     .map_err(|_| "manager lock poisoned".to_string())?
@@ -1264,9 +1302,7 @@ impl ManagedBackend {
                 Ok(())
             }
             Self::SyntheticSegmented(mgr) => {
-                mgr.lock()
-                    .map_err(|_| "synthetic lock poisoned".to_string())?
-                    .stop(mode);
+                mgr.stop(mode);
                 Ok(())
             }
             Self::SyntheticMulti(state) => {
@@ -1281,15 +1317,21 @@ impl ManagedBackend {
             Self::Native {
                 manager,
                 cleanup_timeout,
+                ..
             } => Ok(manager
                 .lock()
                 .map_err(|_| "manager lock poisoned".to_string())?
                 .wait_cleanup(*cleanup_timeout)),
-            Self::SyntheticSegmented(mgr) => Ok(mgr
-                .lock()
-                .map_err(|_| "synthetic lock poisoned".to_string())?
-                .wait_cleanup()),
+            Self::SyntheticSegmented(mgr) => Ok(mgr.wait_cleanup()),
             Self::SyntheticMulti(_) => Ok(true),
+        }
+    }
+
+    fn synthetic_park_wakeups(&self) -> u64 {
+        match self {
+            Self::Native { .. } => 0,
+            Self::SyntheticSegmented(mgr) => mgr.park_wakeups(),
+            Self::SyntheticMulti(state) => state.park_wakeups(),
         }
     }
 }
@@ -1700,13 +1742,13 @@ impl PyManagedStream {
             return wrap_future_as_coroutine(py, &fut);
         }
 
-        let wait_cancel = Cancellation::default();
+        let combined_cancel = Cancellation::default();
         let caller_cancel = cancel.map(|c| c.inner.clone());
         let claim_released = Arc::new(AtomicBool::new(false));
         let hook = Py::new(
             py,
             PyAsyncCancelHook {
-                wait_cancel: wait_cancel.clone(),
+                wait_cancel: combined_cancel.clone(),
                 claim_released: claim_released.clone(),
                 active_readers: self.active_readers.clone(),
             },
@@ -1719,37 +1761,10 @@ impl PyManagedStream {
         let fut_py = fut.clone().unbind();
 
         thread::spawn(move || {
-            let combined_cancel = Cancellation::default();
-            let step_ms = 5u64;
-            let mut elapsed_ms = 0u64;
-            let res = loop {
-                if wait_cancel.is_cancelled()
-                    || caller_cancel
-                        .as_ref()
-                        .is_some_and(Cancellation::is_cancelled)
-                {
-                    combined_cancel.cancel();
-                }
-                let slice_timeout = if combined_cancel.is_cancelled() || timeout_ms == 0 {
-                    0
-                } else {
-                    step_ms.min(timeout_ms.saturating_sub(elapsed_ms))
-                };
-                let step = backend.execute_read(frames, slice_timeout, combined_cancel.clone());
-                match step {
-                    Ok((sess, seg, bkind, meta, read_res)) => {
-                        if read_res.reason == PartialReason::Timeout
-                            && !combined_cancel.is_cancelled()
-                            && elapsed_ms + slice_timeout < timeout_ms
-                        {
-                            elapsed_ms += slice_timeout;
-                            continue;
-                        }
-                        break Ok((sess, seg, bkind, meta, read_res));
-                    }
-                    Err(e) => break Err(e),
-                }
-            };
+            let _caller_guard = caller_cancel
+                .as_ref()
+                .and_then(|c| c.forward_to(&combined_cancel));
+            let res = backend.execute_read(frames, timeout_ms, combined_cancel);
 
             if !claim_released.swap(true, SeqCst) {
                 active_readers.fetch_sub(1, SeqCst);
@@ -1880,6 +1895,12 @@ impl PyManagedStream {
 
     #[pyo3(signature = (mode=PyStopMode(Stop::Drain)))]
     fn stop(&self, py: Python<'_>, mode: PyStopMode) -> PyResult<()> {
+        if let Ok(mut guard) = self.callback_worker.lock()
+            && let Some(ctrl) = guard.as_mut()
+        {
+            ctrl.stop_flag.store(true, SeqCst);
+            ctrl.cb_cancel.cancel();
+        }
         let res = self.backend.stop(mode.0);
         if mode.0 == Stop::Abort {
             py.detach(|| {
@@ -1932,15 +1953,28 @@ impl PyManagedStream {
             return wrap_future_as_coroutine(py, &fut);
         }
 
+        let wait_cancel = Cancellation::default();
+        let claim_released = Arc::new(AtomicBool::new(false));
+        let hook = Py::new(
+            py,
+            PyAsyncCancelHook {
+                wait_cancel: wait_cancel.clone(),
+                claim_released: claim_released.clone(),
+                active_readers: self.active_readers.clone(),
+            },
+        )?;
+        fut.call_method1("add_done_callback", (hook,))?;
+
         let backend = self.backend.clone();
         let active_readers = self.active_readers.clone();
         let loop_py = loop_obj.clone().unbind();
         let fut_py = fut.clone().unbind();
 
         thread::spawn(move || {
-            let cancel = Cancellation::default();
-            let res = backend.execute_read(480, 200, cancel);
-            active_readers.fetch_sub(1, SeqCst);
+            let res = backend.execute_read(480, 200, wait_cancel);
+            if !claim_released.swap(true, SeqCst) {
+                active_readers.fetch_sub(1, SeqCst);
+            }
             Python::attach(|py| {
                 let loop_bound = loop_py.bind(py);
                 let fut_bound = fut_py.bind(py);
@@ -2021,7 +2055,6 @@ impl PyManagedStream {
         let callback_active = self.callback_active.clone();
 
         thread::spawn(move || {
-            let _ = backend.stop(Stop::Abort);
             let handle_opt = if let Ok(mut guard) = callback_worker.lock() {
                 guard.take().and_then(|mut ctrl| {
                     ctrl.stop_flag.store(true, SeqCst);
@@ -2031,6 +2064,7 @@ impl PyManagedStream {
             } else {
                 None
             };
+            let _ = backend.stop(Stop::Abort);
             if let Some(handle) = handle_opt
                 && handle.thread().id() != thread::current().id()
             {
@@ -2626,6 +2660,7 @@ fn open_managed_from_request(
         CaptureManager::open_with_options(req, overflow, timing).map_err(cap_err_to_py_err)?;
     Ok(PyManagedStream::from_backend(ManagedBackend::Native {
         manager: Box::new(Mutex::new(manager)),
+        abort_cancel: Cancellation::default(),
         cleanup_timeout,
     }))
 }
@@ -2708,7 +2743,7 @@ fn _synthetic_permission_denied_demo() -> PyResult<()> {
 fn _synthetic_segmented_demo() -> PyResult<PyManagedStream> {
     let mgr = SyntheticSegmentedManager::new_segmented_demo().map_err(to_py_err)?;
     Ok(PyManagedStream::from_backend(
-        ManagedBackend::SyntheticSegmented(Mutex::new(mgr)),
+        ManagedBackend::SyntheticSegmented(mgr),
     ))
 }
 
@@ -2716,16 +2751,14 @@ fn _synthetic_segmented_demo() -> PyResult<PyManagedStream> {
 fn _synthetic_retention_demo() -> PyResult<PyManagedStream> {
     let mgr = SyntheticSegmentedManager::new_retention_demo().map_err(to_py_err)?;
     Ok(PyManagedStream::from_backend(
-        ManagedBackend::SyntheticSegmented(Mutex::new(mgr)),
+        ManagedBackend::SyntheticSegmented(mgr),
     ))
 }
 
 #[pyfunction]
 fn _synthetic_waiting_demo() -> PyResult<PyManagedStream> {
     Ok(PyManagedStream::from_backend(
-        ManagedBackend::SyntheticSegmented(Mutex::new(
-            SyntheticSegmentedManager::new_waiting_demo(),
-        )),
+        ManagedBackend::SyntheticSegmented(SyntheticSegmentedManager::new_waiting_demo()),
     ))
 }
 
@@ -2734,7 +2767,7 @@ fn _synthetic_cleanup_timeout_demo() -> PyResult<PyManagedStream> {
     let mgr = SyntheticSegmentedManager::new_segmented_demo().map_err(to_py_err)?;
     mgr.simulate_cleanup_timeout.store(true, SeqCst);
     Ok(PyManagedStream::from_backend(
-        ManagedBackend::SyntheticSegmented(Mutex::new(mgr)),
+        ManagedBackend::SyntheticSegmented(mgr),
     ))
 }
 
@@ -2742,10 +2775,13 @@ fn _synthetic_cleanup_timeout_demo() -> PyResult<PyManagedStream> {
 #[pyo3(signature = (failure=PyFailureKind(Failure::Backend)))]
 fn _synthetic_failure_demo(failure: PyFailureKind) -> PyResult<PyManagedStream> {
     Ok(PyManagedStream::from_backend(
-        ManagedBackend::SyntheticSegmented(Mutex::new(
-            SyntheticSegmentedManager::new_failure_demo(failure.0),
-        )),
+        ManagedBackend::SyntheticSegmented(SyntheticSegmentedManager::new_failure_demo(failure.0)),
     ))
+}
+
+#[pyfunction]
+fn _synthetic_park_wakeups(stream: &PyManagedStream) -> u64 {
+    stream.backend.synthetic_park_wakeups()
 }
 
 #[pyfunction]
@@ -2753,18 +2789,28 @@ fn _synthetic_failure_demo(failure: PyFailureKind) -> PyResult<PyManagedStream> 
     sample_format=PySampleType(SampleType::F32),
     clamp_f32=false,
     silence_on_idle=false,
+    idle_grace_ns=30_000_000,
+    converter_rate_hz=None,
+    active_batches=None,
     inject_failed_code=None
 ))]
+#[allow(clippy::too_many_arguments)]
 fn _synthetic_mixed_demo(
     sample_format: PySampleType,
     clamp_f32: bool,
     silence_on_idle: bool,
+    idle_grace_ns: u64,
+    converter_rate_hz: Option<u32>,
+    active_batches: Option<usize>,
     inject_failed_code: Option<u32>,
 ) -> PyResult<PyManagedStream> {
     let state = PortableMultiState::new_demo(
         sample_format.0,
         clamp_f32,
         silence_on_idle,
+        idle_grace_ns,
+        converter_rate_hz,
+        active_batches,
         inject_failed_code,
     )
     .map_err(to_py_err)?;
@@ -2850,13 +2896,13 @@ pub mod capture_system_or_process_audio {
     #[pymodule_export]
     use super::{
         _measure_steady_state_read_into_allocations, _synthetic_cleanup_timeout_demo,
-        _synthetic_failure_demo, _synthetic_mixed_demo, _synthetic_permission_denied_demo,
-        _synthetic_retention_demo, _synthetic_segmented_demo, _synthetic_waiting_demo,
-        PyAudioStream, PyCaptureRequest, PyDiscoveryService, PyDiscoverySubscription,
-        PyManagedStream, applications, capture, check_permissions, default_input_device_id,
-        default_output, default_output_device_id, device, discover, discover_query, find_app,
-        input_device, input_devices, microphone, output_devices, process, processes, request,
-        request_permissions, request_permissions_async, subscribe_discovery,
+        _synthetic_failure_demo, _synthetic_mixed_demo, _synthetic_park_wakeups,
+        _synthetic_permission_denied_demo, _synthetic_retention_demo, _synthetic_segmented_demo,
+        _synthetic_waiting_demo, PyAudioStream, PyCaptureRequest, PyDiscoveryService,
+        PyDiscoverySubscription, PyManagedStream, applications, capture, check_permissions,
+        default_input_device_id, default_output, default_output_device_id, device, discover,
+        discover_query, find_app, input_device, input_devices, microphone, output_devices, process,
+        processes, request, request_permissions, request_permissions_async, subscribe_discovery,
     };
 
     #[pymodule_init]

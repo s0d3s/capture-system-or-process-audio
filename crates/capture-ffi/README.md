@@ -2,7 +2,7 @@
 
 ![capture-system-or-process-audio](https://raw.githubusercontent.com/s0d3s/capture-system-or-process-audio/main/assets/repo_banner.svg)
 
-First-class **C11 ABI** (`include/cspa_experimental.h`, `CSPA_EXPERIMENTAL_ABI_MAJOR = 0`, `CSPA_EXPERIMENTAL_SCHEMA_REVISION = 1`) and **header-only C++17 RAII wrapper** (`include/cspa.hpp`, namespace `cspa`) built directly on top of the unified cross-platform Rust facade (`capture-system-or-process-audio`) across **Windows (`x64`, `ARM64`)**, **Linux (`x86_64`, `aarch64`)**, and **macOS (`Apple Silicon arm64`, `Intel x86_64`)**.
+First-class **C11 ABI** (`include/cspa_experimental.h`, `CSPA_EXPERIMENTAL_ABI_MAJOR = 0`, `CSPA_EXPERIMENTAL_SCHEMA_REVISION = 2`) and **header-only C++17 RAII wrapper** (`include/cspa.hpp`, namespace `cspa`) built directly on top of the unified cross-platform Rust facade (`capture-system-or-process-audio`) across **Windows (`x64`, `ARM64`)**, **Linux (`x86_64`, `aarch64`)**, and **macOS (`Apple Silicon arm64`, `Intel x86_64`)**.
 
 - **Zero Per-OS `#ifdef` Glue:** Identical C11 and C++17 API across WASAPI, PipeWire/PulseAudio, and Core Audio/ScreenCaptureKit.
 - **Panic-Safe & Version-Checked ABI:** Every exported C symbol enforces `catch_unwind` at the FFI boundary and validates `struct_size` + `schema_revision` (`cspa_abi_check`).

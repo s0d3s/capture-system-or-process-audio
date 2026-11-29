@@ -8,10 +8,13 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <CoreMedia/CoreMedia.h>
 #import <AppKit/AppKit.h>
+#include <errno.h>
 #include <mach/mach_time.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
+#include <unistd.h>
 
 typedef struct {
     uint32_t object_id;
@@ -556,12 +559,6 @@ int cspa_mac_classify_device_uid(const char *device_uid,
             return 0;
         }
         return -1;
-    }
-}
-
-void cspa_mac_pump_runloop_ms(uint32_t ms) {
-    @autoreleasepool {
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, (double)ms / 1000.0, false);
     }
 }
 
@@ -1436,5 +1433,111 @@ int cspa_mac_unregister_device_listener(void *handle) {
                                           cspa_mac_property_listener_proc, sess);
     }
     free(sess);
+    return 0;
+}
+
+typedef struct {
+    int kq;
+    uint32_t tracked_pid;
+} CspaMacProcExitMonitor;
+
+int cspa_mac_open_proc_exit_monitor(uint32_t pid, void **out_handle) {
+    if (!out_handle) return -1;
+    *out_handle = NULL;
+    int kq = kqueue();
+    if (kq < 0) return -2;
+
+    struct kevent user_ev;
+    EV_SET(&user_ev, 1, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    if (kevent(kq, &user_ev, 1, NULL, 0, NULL) < 0) {
+        close(kq);
+        return -3;
+    }
+
+    CspaMacProcExitMonitor *mon =
+        (CspaMacProcExitMonitor *)calloc(1, sizeof(CspaMacProcExitMonitor));
+    if (!mon) {
+        close(kq);
+        return -4;
+    }
+    mon->kq = kq;
+    mon->tracked_pid = 0;
+
+    if (pid != 0) {
+        struct kevent proc_ev;
+        EV_SET(&proc_ev, (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+        if (kevent(kq, &proc_ev, 1, NULL, 0, NULL) == 0) {
+            mon->tracked_pid = pid;
+        } else {
+            struct kevent trig;
+            EV_SET(&trig, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+            (void)kevent(kq, &trig, 1, NULL, 0, NULL);
+        }
+    }
+    *out_handle = mon;
+    return 0;
+}
+
+int cspa_mac_update_proc_exit_monitor_pid(void *handle, uint32_t pid) {
+    if (!handle) return -1;
+    CspaMacProcExitMonitor *mon = (CspaMacProcExitMonitor *)handle;
+    if (mon->kq < 0) return -1;
+
+    if (mon->tracked_pid != 0 && mon->tracked_pid != pid) {
+        struct kevent del_ev;
+        EV_SET(&del_ev, (uintptr_t)mon->tracked_pid, EVFILT_PROC, EV_DELETE, 0, 0, NULL);
+        (void)kevent(mon->kq, &del_ev, 1, NULL, 0, NULL);
+        mon->tracked_pid = 0;
+    }
+    if (pid != 0 && mon->tracked_pid != pid) {
+        struct kevent add_ev;
+        EV_SET(&add_ev, (uintptr_t)pid, EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, NULL);
+        if (kevent(mon->kq, &add_ev, 1, NULL, 0, NULL) == 0) {
+            mon->tracked_pid = pid;
+        }
+    }
+    struct kevent trig;
+    EV_SET(&trig, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+    (void)kevent(mon->kq, &trig, 1, NULL, 0, NULL);
+    return 0;
+}
+
+int cspa_mac_wait_proc_exit_or_wake(void *handle) {
+    if (!handle) return -1;
+    CspaMacProcExitMonitor *mon = (CspaMacProcExitMonitor *)handle;
+    if (mon->kq < 0) return -1;
+    for (;;) {
+        struct kevent out_ev;
+        int rc = kevent(mon->kq, NULL, 0, &out_ev, 1, NULL);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (rc == 0) continue;
+        if (out_ev.filter == EVFILT_PROC) {
+            mon->tracked_pid = 0;
+            return 1;
+        }
+        return 0;
+    }
+}
+
+int cspa_mac_wake_proc_exit_monitor(void *handle) {
+    if (!handle) return -1;
+    CspaMacProcExitMonitor *mon = (CspaMacProcExitMonitor *)handle;
+    if (mon->kq < 0) return -1;
+    struct kevent trig;
+    EV_SET(&trig, 1, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+    return kevent(mon->kq, &trig, 1, NULL, 0, NULL) == 0 ? 0 : -1;
+}
+
+int cspa_mac_close_proc_exit_monitor(void *handle) {
+    if (!handle) return 0;
+    CspaMacProcExitMonitor *mon = (CspaMacProcExitMonitor *)handle;
+    if (mon->kq >= 0) {
+        close(mon->kq);
+        mon->kq = -1;
+    }
+    free(mon);
     return 0;
 }

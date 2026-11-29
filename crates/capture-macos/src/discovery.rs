@@ -434,6 +434,7 @@ impl PlatformDiscovery {
 
             let mac_query =
                 DiscoveryQuery::all_for_os(PlatformOs::MacOs).with_backends(backends.clone());
+            service.set_watcher_thread(Some(thread::current()));
 
             while !stop_bg.load(SeqCst) {
                 if service.active_subscriber_count() == 0 {
@@ -446,10 +447,16 @@ impl PlatformDiscovery {
                     }
                     last_scan = std::time::Instant::now();
                 }
-                if !dirty.load(SeqCst) && !stop_bg.load(SeqCst) {
-                    thread::park_timeout(Duration::from_millis(50));
+                if !dirty.load(SeqCst)
+                    && !stop_bg.load(SeqCst)
+                    && service.active_subscriber_count() > 0
+                {
+                    thread::park_timeout(
+                        Duration::from_millis(500).saturating_sub(last_scan.elapsed()),
+                    );
                 }
             }
+            service.set_watcher_thread(None);
         });
 
         *guard = Some(WatcherWorker {
@@ -686,7 +693,15 @@ impl DefaultEndpointObserver for PlatformDefaultOutputObserver {
                         *latest_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(uid);
                     }
                     if !dirty.load(SeqCst) && !stop_bg.load(SeqCst) {
-                        thread::park_timeout(Duration::from_millis(500));
+                        #[cfg(target_os = "macos")]
+                        let has_listener = _listener_guard.0.is_some();
+                        #[cfg(not(target_os = "macos"))]
+                        let has_listener = false;
+                        if has_listener {
+                            thread::park();
+                        } else {
+                            thread::park_timeout(Duration::from_millis(500));
+                        }
                     }
                 }
             });
@@ -785,7 +800,15 @@ impl DefaultEndpointObserver for PlatformDefaultInputObserver {
                         *latest_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(uid);
                     }
                     if !dirty.load(SeqCst) && !stop_bg.load(SeqCst) {
-                        thread::park_timeout(Duration::from_millis(500));
+                        #[cfg(target_os = "macos")]
+                        let has_listener = _listener_guard.0.is_some();
+                        #[cfg(not(target_os = "macos"))]
+                        let has_listener = false;
+                        if has_listener {
+                            thread::park();
+                        } else {
+                            thread::park_timeout(Duration::from_millis(500));
+                        }
                     }
                 }
             });

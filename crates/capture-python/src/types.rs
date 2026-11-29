@@ -604,6 +604,7 @@ impl PyMixerConfig {
         drift_hold_ms=500,
         drift_crossfade_frames=64,
         silence_on_idle=false,
+        idle_grace_ns=30_000_000,
         on_input_failure=PyOnInputFailure(OnInputFailure::Degrade)
     ))]
     #[allow(clippy::too_many_arguments)]
@@ -618,6 +619,7 @@ impl PyMixerConfig {
         drift_hold_ms: u64,
         drift_crossfade_frames: usize,
         silence_on_idle: bool,
+        idle_grace_ns: u64,
         on_input_failure: PyOnInputFailure,
     ) -> PyResult<Self> {
         let inner = MixerConfig {
@@ -631,6 +633,7 @@ impl PyMixerConfig {
             drift_hold_ns: drift_hold_ms.saturating_mul(1_000_000),
             drift_crossfade_frames,
             silence_on_idle,
+            idle_grace_ns,
             on_input_failure: on_input_failure.0,
         };
         inner
@@ -690,8 +693,38 @@ impl PyMixerConfig {
     }
 
     #[getter]
+    fn idle_grace_ns(&self) -> u64 {
+        self.inner.idle_grace_ns
+    }
+
+    #[getter]
     fn on_input_failure(&self) -> PyOnInputFailure {
         PyOnInputFailure(self.inner.on_input_failure)
+    }
+
+    fn __repr__(&self) -> String {
+        let on_fail_member = PyOnInputFailure::SPEC.variants
+            [PyOnInputFailure::variant_index(self.inner.on_input_failure)]
+        .member;
+        format!(
+            "MixerConfig(alignment_window_ms={}, max_input_buffer_ms={}, max_input_slots={}, output_queue_slots={}, clamp_f32={}, drift_threshold_ms={}, drift_hysteresis_ms={}, drift_hold_ms={}, drift_crossfade_frames={}, silence_on_idle={}, idle_grace_ns={}, on_input_failure=OnInputFailure.{})",
+            self.alignment_window_ms(),
+            self.max_input_buffer_ms(),
+            self.max_input_slots(),
+            self.output_queue_slots(),
+            if self.clamp_f32() { "True" } else { "False" },
+            self.drift_threshold_ms(),
+            self.drift_hysteresis_ms(),
+            self.drift_hold_ms(),
+            self.drift_crossfade_frames(),
+            if self.silence_on_idle() {
+                "True"
+            } else {
+                "False"
+            },
+            self.idle_grace_ns(),
+            on_fail_member,
+        )
     }
 }
 

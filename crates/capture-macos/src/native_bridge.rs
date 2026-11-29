@@ -167,6 +167,11 @@ mod imp {
             out_handle: *mut *mut c_void,
         ) -> c_int;
         fn cspa_mac_unregister_device_listener(handle: *mut c_void) -> c_int;
+        fn cspa_mac_open_proc_exit_monitor(pid: u32, out_handle: *mut *mut c_void) -> c_int;
+        fn cspa_mac_update_proc_exit_monitor_pid(handle: *mut c_void, pid: u32) -> c_int;
+        fn cspa_mac_wait_proc_exit_or_wake(handle: *mut c_void) -> c_int;
+        fn cspa_mac_wake_proc_exit_monitor(handle: *mut c_void) -> c_int;
+        fn cspa_mac_close_proc_exit_monitor(handle: *mut c_void) -> c_int;
     }
 
     pub fn os_version() -> (u32, u32, u32) {
@@ -812,6 +817,70 @@ mod imp {
     }
 
     impl Drop for NativeDeviceListenerHandle {
+        fn drop(&mut self) {
+            self.close();
+        }
+    }
+
+    pub struct NativeProcExitMonitor {
+        raw: *mut c_void,
+    }
+
+    // SAFETY: `NativeProcExitMonitor` owns a `kqueue` file descriptor synchronized by the kernel.
+    unsafe impl Send for NativeProcExitMonitor {}
+    unsafe impl Sync for NativeProcExitMonitor {}
+
+    impl NativeProcExitMonitor {
+        pub fn open(pid: u32) -> Option<Self> {
+            let mut raw: *mut c_void = std::ptr::null_mut();
+            // SAFETY: allocates a `kqueue` watching `EVFILT_USER` and optional `EVFILT_PROC`.
+            let rc = unsafe { cspa_mac_open_proc_exit_monitor(pid, &mut raw) };
+            if rc == 0 && !raw.is_null() {
+                Some(Self { raw })
+            } else {
+                None
+            }
+        }
+
+        pub fn update_pid(&self, pid: u32) {
+            if !self.raw.is_null() {
+                // SAFETY: updates the watched `EVFILT_PROC` ident and triggers `EVFILT_USER`.
+                unsafe {
+                    let _ = cspa_mac_update_proc_exit_monitor_pid(self.raw, pid);
+                }
+            }
+        }
+
+        /// Block in `kevent` until `EVFILT_PROC` `NOTE_EXIT` (`true`) or `EVFILT_USER` wake (`false`).
+        pub fn wait_exit_or_wake(&self) -> bool {
+            if self.raw.is_null() {
+                return false;
+            }
+            // SAFETY: blocks in `kevent` on `self.raw`.
+            unsafe { cspa_mac_wait_proc_exit_or_wake(self.raw) == 1 }
+        }
+
+        pub fn wake(&self) {
+            if !self.raw.is_null() {
+                // SAFETY: triggers `EVFILT_USER` on `self.raw`.
+                unsafe {
+                    let _ = cspa_mac_wake_proc_exit_monitor(self.raw);
+                }
+            }
+        }
+
+        pub fn close(&mut self) {
+            if !self.raw.is_null() {
+                // SAFETY: closes the `kqueue` fd and frees the monitor struct.
+                unsafe {
+                    let _ = cspa_mac_close_proc_exit_monitor(self.raw);
+                }
+                self.raw = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl Drop for NativeProcExitMonitor {
         fn drop(&mut self) {
             self.close();
         }

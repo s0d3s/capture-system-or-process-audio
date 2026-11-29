@@ -66,6 +66,7 @@ Every change in Panel `[1]` or Panel `[2]` immediately runs side-effect-free `Ca
 | **`[F32]`** | `[F32]` $\rightarrow$ `[I16]` $\rightarrow$ `[I24]` $\rightarrow$ `[I32]` | Target PCM `SampleType` (`CycleSampleFormat`) |
 | **`[Dither:...]`** | `[Dither:TPDF]` $\leftrightarrow$ `[Dither:None]` | SplitMix64 `DitherMode` (`CycleDither`) |
 | **`[Idle:...]`** | `[Idle:Park]` $\leftrightarrow$ `[Idle:Silence]` | `silence_on_idle` continuous silent-frame synthesis (`ToggleSilenceOnIdle`) |
+| **`[Grc:...]`** | `[Grc:15ms]` $\rightarrow$ `[Grc:30ms]` $\rightarrow$ `[Grc:60ms]` $\rightarrow$ `[Grc:120ms]` | Media-horizon `MixerConfig.idle_grace_ns` grace window (`CycleIdleGrace`) |
 | **`[DropOldest]`** | `[DropOldest]` $\rightarrow$ `[DropNewest]` $\rightarrow$ `[Ovf:Fail]` | Real-time SPSC `Overflow` policy (`CycleOverflowPolicy`) |
 
 ### Live Plan Readout & Inline Permissions Strip
@@ -87,7 +88,7 @@ Press <Kbd windows="V" /> or click any tab (`SelectVisMode`) to switch real-time
 
 ## Panel `[4]` — Active Stream & Mixer Telemetry
 
-- **`Session :`** Live total frames, KiB captured, hot-swap segment count (`Segs`), and active `contributing_mask` bitmask.
+- **`Session :`** Live block provenance badge (**`[LIVE PCM]`** vs **`[SYNTH SIL]`** when `silence_on_idle` is synthesizing zero blocks), total frames, KiB captured, hot-swap segment count (`Segs`), and active `contributing_mask` bitmask.
 - **`CspaMixer:`** Clock-domain-gated relative skew (`Skew X.XXms (±Y.YYms)` when inputs share a calibrated clock domain, or `Skew cross-clock` across independent hardware oscillators), `Clips`, `Slips` (`64`-frame crossfade drift corrections), and `Late` input counts.
 - **Per-Input `InputStatusHandle` Rows:** Displays `#idx`, `ParticipationState` (`[ACTIVE]`, `[IDLE]`, `[WAIT]`, `[LATE]`, `[EXITED]`, `[FAIL]`), normalizer mode badge (**`[48k->48k BYPASS]`** vs **`[16k 1ch->48k 2ch SYNC]`**), target ID, queued packet count (`q:`), and per-input drift slips (`slp:`).
 

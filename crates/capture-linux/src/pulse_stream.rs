@@ -13,8 +13,8 @@ use crate::core::{
     },
     storage::Pool,
     stream_runtime::{
-        EndReason, ReadySignal, StreamReadContext, poll_read_stream, poll_read_stream_into,
-        signal_stream_stop,
+        EndReason, ReadySignal, StreamReadContext, WorkerLifecycle, poll_read_stream,
+        poll_read_stream_into, signal_stream_stop,
     },
     traits::{AudioStreamBackend, CapabilityError, OpenableStreamBackend, TimingRequirement},
 };
@@ -25,10 +25,11 @@ use crate::pipewire_stream::{
     publish_linux_packet,
 };
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
 };
-use std::thread::{self, JoinHandle};
+#[cfg(target_os = "linux")]
+use std::thread;
 use std::time::{Duration, Instant};
 
 const POOL_SLOTS: usize = 8;
@@ -48,11 +49,16 @@ pub struct PulseStream {
     ended: Arc<AtomicU32>,
     #[cfg_attr(not(any(test, feature = "native-tests")), allow(dead_code))]
     server_kind: PulseServerKind,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    lifecycle: WorkerLifecycle,
     _reservation: StorageReservation,
 }
 
 impl PulseStream {
+    #[inline]
+    pub(crate) fn ready_signal(&self) -> &Arc<ReadySignal> {
+        &self.ready
+    }
+
     pub(crate) fn arm(&self) {
         self.armed.store(true, SeqCst);
     }
@@ -156,25 +162,21 @@ impl AudioStreamBackend for PulseStream {
     fn stop(&self, mode: Stop) {
         let _ = self.ended.compare_exchange(0, 1, SeqCst, SeqCst);
         signal_stream_stop(&self.control, &self.stop, &self.ready, mode);
+        self.lifecycle.request_stop();
     }
 
     fn resources_done(&self) -> bool {
-        let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_some_and(JoinHandle::is_finished)
-            && let Some(handle) = guard.take()
-        {
-            let _ = handle.join();
+        let done = self.lifecycle.is_complete();
+        if self.lifecycle.panicked() {
+            self.control.fail(Failure::Backend);
         }
-        guard.is_none()
+        done && self.control.resources_done()
     }
 
     fn wait_cleanup(&self, timeout: Duration) -> bool {
         self.stop.store(true, SeqCst);
         self.ready.notify();
-        let started = Instant::now();
-        while !self.resources_done() && started.elapsed() < timeout {
-            thread::sleep(Duration::from_millis(1));
-        }
+        let _ = self.lifecycle.wait(timeout);
         self.resources_done()
     }
 }
@@ -192,8 +194,8 @@ mod imp {
     use crate::loader::{
         PA_CONTEXT_FAILED, PA_CONTEXT_NOAUTOSPAWN, PA_CONTEXT_READY, PA_CONTEXT_TERMINATED,
         PA_SAMPLE_FLOAT32LE, PA_SAMPLE_S16LE, PA_SAMPLE_S24LE, PA_SAMPLE_S32LE,
-        PA_STREAM_ADJUST_LATENCY, PA_STREAM_FAILED, PA_STREAM_READY, PA_STREAM_TERMINATED,
-        PaBufferAttr, PaSampleSpec, PulseLibrary,
+        PA_STREAM_ADJUST_LATENCY, PA_STREAM_DONT_MOVE, PA_STREAM_FAILED, PA_STREAM_READY,
+        PA_STREAM_TERMINATED, PaBufferAttr, PaSampleSpec, PulseLibrary,
     };
     use std::ffi::{CString, c_int, c_void};
 
@@ -383,6 +385,7 @@ mod imp {
 
         let armed = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
+        let (spawner, exit_guard) = WorkerLifecycle::prepare(stop.clone());
         let ready = Arc::new(ReadySignal::default());
         let ended = Arc::new(AtomicU32::new(0));
         let armed_worker = armed.clone();
@@ -393,6 +396,7 @@ mod imp {
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), CapabilityError>>(1);
 
         let worker = thread::spawn(move || {
+            let _exit_guard = exit_guard;
             struct PaReadCtx {
                 mainloop: *mut c_void,
                 signal_fn: unsafe extern "C" fn(*mut c_void, c_int),
@@ -402,6 +406,7 @@ mod imp {
                 producer: Producer,
                 policy: Overflow,
                 ready: Arc<ReadySignal>,
+                worker_thread: thread::Thread,
                 clock_domain: u64,
                 coalesce_frames: usize,
                 sequence: u64,
@@ -417,6 +422,7 @@ mod imp {
                 // SAFETY: `userdata` points to `PaReadCtx`.
                 unsafe {
                     let ctx = &*(userdata as *const PaReadCtx);
+                    ctx.worker_thread.unpark();
                     (ctx.signal_fn)(ctx.mainloop, 0);
                 }
             }
@@ -425,6 +431,7 @@ mod imp {
                 // SAFETY: `userdata` points to `PaReadCtx`.
                 unsafe {
                     let ctx = &*(userdata as *const PaReadCtx);
+                    ctx.worker_thread.unpark();
                     (ctx.signal_fn)(ctx.mainloop, 0);
                 }
             }
@@ -442,6 +449,7 @@ mod imp {
                         let mut nbytes: usize = 0;
                         if (ctx.peek_fn)(stream, &mut data_ptr, &mut nbytes) < 0 {
                             ctx.failed.store(true, SeqCst);
+                            ctx.worker_thread.unpark();
                             break;
                         }
                         if nbytes == 0 {
@@ -522,6 +530,7 @@ mod imp {
                     peek_fn: lib.pa_stream_peek,
                     drop_fn: lib.pa_stream_drop,
                     get_time_fn: lib.pa_stream_get_time,
+                    worker_thread: thread::current(),
                     producer,
                     policy: overflow,
                     ready: ready_worker.clone(),
@@ -631,9 +640,13 @@ mod imp {
                         .map_or(std::ptr::null(), |c| c.as_ptr())
                 };
 
-                if (lib.pa_stream_connect_record)(stream, dev_ptr, &attr, PA_STREAM_ADJUST_LATENCY)
-                    < 0
-                {
+                let record_flags = if monitor_sink_input_index.is_some() {
+                    PA_STREAM_ADJUST_LATENCY | PA_STREAM_DONT_MOVE
+                } else {
+                    PA_STREAM_ADJUST_LATENCY
+                };
+
+                if (lib.pa_stream_connect_record)(stream, dev_ptr, &attr, record_flags) < 0 {
                     (lib.pa_stream_set_state_callback)(stream, None, std::ptr::null_mut());
                     (lib.pa_stream_set_read_callback)(stream, None, std::ptr::null_mut());
                     (lib.pa_stream_unref)(stream);
@@ -683,7 +696,31 @@ mod imp {
                     && !read_ctx.producer.control_handle().stopping()
                     && !read_ctx.failed.load(SeqCst)
                 {
-                    thread::sleep(Duration::from_millis(5));
+                    (lib.pa_threaded_mainloop_lock)(mainloop);
+                    let ctx_st = (lib.pa_context_get_state)(context);
+                    let str_st = (lib.pa_stream_get_state)(stream);
+                    (lib.pa_threaded_mainloop_unlock)(mainloop);
+                    if ctx_st == PA_CONTEXT_FAILED
+                        || ctx_st == PA_CONTEXT_TERMINATED
+                        || str_st == PA_STREAM_FAILED
+                        || str_st == PA_STREAM_TERMINATED
+                    {
+                        let monitor_unlinked = monitor_sink_input_index.is_some()
+                            && ctx_st == PA_CONTEXT_READY
+                            && str_st == PA_STREAM_FAILED;
+                        if !monitor_unlinked
+                            && (ctx_st == PA_CONTEXT_FAILED || str_st == PA_STREAM_FAILED)
+                        {
+                            read_ctx.failed.store(true, SeqCst);
+                        }
+                        break;
+                    }
+                    if !stop_worker.load(SeqCst)
+                        && !read_ctx.producer.control_handle().stopping()
+                        && !read_ctx.failed.load(SeqCst)
+                    {
+                        thread::park();
+                    }
                 }
 
                 (lib.pa_threaded_mainloop_lock)(mainloop);
@@ -693,14 +730,40 @@ mod imp {
                 (lib.pa_stream_unref)(stream);
                 (lib.pa_context_set_state_callback)(context, None, std::ptr::null_mut());
                 (lib.pa_context_disconnect)(context);
+                (lib.pa_context_unref)(context);
                 (lib.pa_threaded_mainloop_unlock)(mainloop);
                 (lib.pa_threaded_mainloop_stop)(mainloop);
-                (lib.pa_context_unref)(context);
                 (lib.pa_threaded_mainloop_free)(mainloop);
+
+                if !read_ctx.failed.load(SeqCst)
+                    && !read_ctx.producer.control_handle().stopping()
+                    && read_ctx.coalesce_len >= stride
+                {
+                    let tail_frames = read_ctx.coalesce_len / stride;
+                    let tail_bytes = tail_frames * stride;
+                    let acquired = read_ctx.producer.trace().map(|_| Instant::now());
+                    publish_linux_packet(
+                        &mut read_ctx.producer,
+                        &read_ctx.coalesce_buf[..tail_bytes],
+                        false,
+                        false,
+                        tail_frames,
+                        None,
+                        read_ctx.clock_domain,
+                        &mut read_ctx.sequence,
+                        &mut read_ctx.segment,
+                        &mut read_ctx.frame_cursor,
+                        read_ctx.policy,
+                        acquired,
+                    );
+                    read_ctx.coalesce_len = 0;
+                }
 
                 if read_ctx.failed.load(SeqCst) {
                     let _ = ended_worker.compare_exchange(0, 3, SeqCst, SeqCst);
                     read_ctx.producer.fail_capture(Failure::Backend);
+                } else if monitor_sink_input_index.is_some() && !stop_worker.load(SeqCst) {
+                    let _ = ended_worker.compare_exchange(0, 2, SeqCst, SeqCst);
                 } else {
                     let _ = ended_worker.compare_exchange(0, 1, SeqCst, SeqCst);
                 }
@@ -709,6 +772,7 @@ mod imp {
             }
         });
 
+        let lifecycle = spawner.bind(worker);
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(())) => {
                 let control = reader.control_handle();
@@ -723,18 +787,16 @@ mod imp {
                     ready,
                     ended,
                     server_kind,
-                    worker: Mutex::new(Some(worker)),
+                    lifecycle,
                     _reservation: retained_reservation,
                 })
             }
             Ok(Err(err)) => {
-                stop.store(true, SeqCst);
-                let _ = worker.join();
+                let _ = lifecycle.wait(Duration::from_secs(5));
                 Err(err)
             }
             Err(_) => {
-                stop.store(true, SeqCst);
-                let _ = worker.join();
+                let _ = lifecycle.wait(Duration::from_millis(500));
                 Err(CapabilityError::ServerUnavailable)
             }
         }
@@ -940,6 +1002,14 @@ impl PlatformStream {
         match self {
             Self::PipeWire(s) => s.arm(),
             Self::Pulse(s) => s.arm(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn ready_signal(&self) -> &Arc<ReadySignal> {
+        match self {
+            Self::PipeWire(s) => s.ready_signal(),
+            Self::Pulse(s) => s.ready_signal(),
         }
     }
 

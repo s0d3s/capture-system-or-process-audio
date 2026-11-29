@@ -17,7 +17,7 @@ All 64-bit `sizeof(...)` byte widths and `offsetof(...)` invariants below are co
 | [`cspa_pcm_format_record`](#cspa_pcm_format_record) | `24 B` | Yes |
 | [`cspa_capture_target_record`](#cspa_capture_target_record) | `832 B` | Yes |
 | [`cspa_discovery_query_record`](#cspa_discovery_query_record) | `72 B` | Yes |
-| [`cspa_mixer_config_record`](#cspa_mixer_config_record) | `72 B` | Yes |
+| [`cspa_mixer_config_record`](#cspa_mixer_config_record) | `80 B` | Yes |
 | [`cspa_output_converter_record`](#cspa_output_converter_record) | `40 B` | Yes |
 | [`cspa_aggregate_budgets_record`](#cspa_aggregate_budgets_record) | `48 B` | Yes |
 | [`cspa_capture_request_record`](#cspa_capture_request_record) | `96 B` | Yes |
@@ -152,7 +152,7 @@ Verified field offsets: `offsetof(backends) == 48`.
 
 ### `cspa_mixer_config_record`
 
-**64-bit size:** `72 bytes`
+**64-bit size:** `80 bytes`
 
 {/* cspa-snippet: ignore */}
 ```c
@@ -170,10 +170,11 @@ typedef struct cspa_mixer_config_record {
     uint64_t drift_threshold_ns;
     uint64_t drift_hysteresis_ns;
     uint64_t drift_hold_ns;
+    uint64_t idle_grace_ns;
 } cspa_mixer_config_record;
 ```
 
-Verified field offsets: `offsetof(alignment_window_ns) == 32`.
+Verified field offsets: `offsetof(alignment_window_ns) == 32`, `offsetof(idle_grace_ns) == 72`.
 
 ### `cspa_output_converter_record`
 

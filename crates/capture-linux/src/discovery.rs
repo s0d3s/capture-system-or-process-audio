@@ -345,16 +345,20 @@ mod imp {
 
         unsafe extern "C" fn on_core_error(
             data: *mut c_void,
-            _id: u32,
+            id: u32,
             _seq: c_int,
             _res: c_int,
             _msg: *const c_char,
         ) {
-            // SAFETY: `data` points to `PwSnapState`.
-            unsafe {
-                let st = &mut *(data as *mut PwSnapState<'_>);
-                st.failed = true;
-                (st.quit_fn)(st.loop_ptr);
+            // SAFETY: `data` points to `PwSnapState`. Only `PW_ID_CORE` (`0`) indicates a
+            // core connection error; `id != 0` (`-ENOENT`) occurs normally when a transient
+            // client/node global vanishes between `on_global` and `registry_bind`.
+            if id == 0 {
+                unsafe {
+                    let st = &mut *(data as *mut PwSnapState<'_>);
+                    st.failed = true;
+                    (st.quit_fn)(st.loop_ptr);
+                }
             }
         }
 
@@ -748,16 +752,18 @@ mod imp {
 
         unsafe extern "C" fn on_core_error(
             data: *mut c_void,
-            _id: u32,
+            id: u32,
             _seq: c_int,
             _res: c_int,
             _msg: *const c_char,
         ) {
-            // SAFETY: `data` points to `PwDefaultsOnlyState`.
-            unsafe {
-                let st = &mut *(data as *mut PwDefaultsOnlyState<'_>);
-                st.failed = true;
-                (st.quit_fn)(st.loop_ptr);
+            // SAFETY: `data` points to `PwDefaultsOnlyState`. Ignore non-core proxy `-ENOENT`.
+            if id == 0 {
+                unsafe {
+                    let st = &mut *(data as *mut PwDefaultsOnlyState<'_>);
+                    st.failed = true;
+                    (st.quit_fn)(st.loop_ptr);
+                }
             }
         }
 
@@ -1478,7 +1484,7 @@ mod imp {
                 (lib.pa_threaded_mainloop_unlock)(mainloop);
 
                 while !stop.load(SeqCst) {
-                    thread::sleep(Duration::from_millis(20));
+                    thread::park();
                 }
 
                 (lib.pa_threaded_mainloop_lock)(mainloop);
@@ -1496,10 +1502,12 @@ mod imp {
     pub fn spawn_pulse_new_sink_input_watcher(
         paths: &LinuxClientPaths,
         dirty: Arc<AtomicBool>,
+        wake: Option<Arc<crate::core::stream_runtime::SessionNotifier>>,
         stop: Arc<AtomicBool>,
     ) -> Option<JoinHandle<()>> {
         let lib = PulseLibrary::load(paths).ok()?;
-        Some(thread::spawn(move || {
+        let (sub_ready_tx, sub_ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let handle = thread::spawn(move || {
             const PA_SUBSCRIPTION_MASK_SINK_INPUT: c_int = 0x0004;
             const PA_SUBSCRIPTION_EVENT_FACILITY_MASK: c_int = 0x000F;
             const PA_SUBSCRIPTION_EVENT_SINK_INPUT: c_int = 0x0002;
@@ -1510,6 +1518,8 @@ mod imp {
                 mainloop: *mut c_void,
                 signal_fn: unsafe extern "C" fn(*mut c_void, c_int),
                 dirty: Arc<AtomicBool>,
+                wake: Option<Arc<crate::core::stream_runtime::SessionNotifier>>,
+                subscribed: AtomicBool,
             }
 
             unsafe extern "C" fn on_state(_ctx: *mut c_void, userdata: *mut c_void) {
@@ -1517,6 +1527,25 @@ mod imp {
                     // SAFETY: `userdata` points to `NewSiState`.
                     unsafe {
                         let st = &*(userdata as *const NewSiState);
+                        (st.signal_fn)(st.mainloop, 0);
+                    }
+                }
+            }
+
+            unsafe extern "C" fn on_subscribe_ready(
+                _ctx: *mut c_void,
+                _success: c_int,
+                userdata: *mut c_void,
+            ) {
+                if !userdata.is_null() {
+                    // SAFETY: `userdata` points to `NewSiState`.
+                    unsafe {
+                        let st = &*(userdata as *const NewSiState);
+                        st.dirty.store(true, SeqCst);
+                        st.subscribed.store(true, SeqCst);
+                        if let Some(ref notifier) = st.wake {
+                            let _ = notifier.notify();
+                        }
                         (st.signal_fn)(st.mainloop, 0);
                     }
                 }
@@ -1539,6 +1568,9 @@ mod imp {
                     unsafe {
                         let st = &*(userdata as *const NewSiState);
                         st.dirty.store(true, SeqCst);
+                        if let Some(ref notifier) = st.wake {
+                            let _ = notifier.notify();
+                        }
                     }
                 }
             }
@@ -1559,6 +1591,8 @@ mod imp {
                     mainloop,
                     signal_fn: lib.pa_threaded_mainloop_signal,
                     dirty,
+                    wake,
+                    subscribed: AtomicBool::new(false),
                 });
                 let st_ptr: *mut c_void = (&mut *st as *mut NewSiState).cast();
                 (lib.pa_context_set_state_callback)(ctx, Some(on_state), st_ptr);
@@ -1572,6 +1606,7 @@ mod imp {
                     (lib.pa_context_set_state_callback)(ctx, None, std::ptr::null_mut());
                     (lib.pa_context_unref)(ctx);
                     (lib.pa_threaded_mainloop_free)(mainloop);
+                    let _ = sub_ready_tx.send(());
                     return;
                 }
                 if (lib.pa_threaded_mainloop_start)(mainloop) < 0 {
@@ -1579,6 +1614,7 @@ mod imp {
                     (lib.pa_context_disconnect)(ctx);
                     (lib.pa_context_unref)(ctx);
                     (lib.pa_threaded_mainloop_free)(mainloop);
+                    let _ = sub_ready_tx.send(());
                     return;
                 }
                 (lib.pa_threaded_mainloop_lock)(mainloop);
@@ -1599,17 +1635,25 @@ mod imp {
                     let sub_op = (lib.pa_context_subscribe)(
                         ctx,
                         PA_SUBSCRIPTION_MASK_SINK_INPUT,
-                        None,
+                        Some(on_subscribe_ready),
                         st_ptr,
                     );
                     if !sub_op.is_null() {
                         (lib.pa_operation_unref)(sub_op);
+                        while !stop.load(SeqCst) && !st.subscribed.load(SeqCst) {
+                            let state = (lib.pa_context_get_state)(ctx);
+                            if state == PA_CONTEXT_FAILED || state == PA_CONTEXT_TERMINATED {
+                                break;
+                            }
+                            (lib.pa_threaded_mainloop_wait)(mainloop);
+                        }
                     }
                 }
                 (lib.pa_threaded_mainloop_unlock)(mainloop);
+                let _ = sub_ready_tx.send(());
 
                 while !stop.load(SeqCst) {
-                    thread::sleep(Duration::from_millis(20));
+                    thread::park();
                 }
 
                 (lib.pa_threaded_mainloop_lock)(mainloop);
@@ -1621,7 +1665,9 @@ mod imp {
                 (lib.pa_context_unref)(ctx);
                 (lib.pa_threaded_mainloop_free)(mainloop);
             }
-        }))
+        });
+        let _ = sub_ready_rx.recv_timeout(Duration::from_millis(200));
+        Some(handle)
     }
 }
 
@@ -1637,6 +1683,7 @@ pub use imp::{
 pub fn spawn_pulse_new_sink_input_watcher(
     _paths: &LinuxClientPaths,
     _dirty: Arc<AtomicBool>,
+    _wake: Option<Arc<crate::core::stream_runtime::SessionNotifier>>,
     _stop: Arc<AtomicBool>,
 ) -> Option<JoinHandle<()>> {
     None
@@ -2011,6 +2058,7 @@ impl PlatformDiscovery {
 
             let linux_query =
                 DiscoveryQuery::all_for_os(PlatformOs::Linux).with_backends(backends.clone());
+            service.set_watcher_thread(Some(thread::current()));
 
             while !stop_bg.load(SeqCst) {
                 if service.active_subscriber_count() == 0 {
@@ -2026,12 +2074,19 @@ impl PlatformDiscovery {
                     }
                     last_scan = std::time::Instant::now();
                 }
-                if !dirty.load(SeqCst) && !stop_bg.load(SeqCst) {
-                    thread::park_timeout(Duration::from_millis(50));
+                if !dirty.load(SeqCst)
+                    && !stop_bg.load(SeqCst)
+                    && service.active_subscriber_count() > 0
+                {
+                    thread::park_timeout(
+                        Duration::from_millis(500).saturating_sub(last_scan.elapsed()),
+                    );
                 }
             }
+            service.set_watcher_thread(None);
 
             if let Some(h) = sub_handle {
+                h.thread().unpark();
                 let _ = h.join();
             }
         });
@@ -2271,10 +2326,15 @@ impl PlatformDefaultOutputObserver {
                         }
                     }
                     if !dirty.load(SeqCst) && !stop_bg.load(SeqCst) {
-                        thread::park_timeout(Duration::from_millis(500));
+                        if has_event_sub {
+                            thread::park();
+                        } else {
+                            thread::park_timeout(Duration::from_millis(500));
+                        }
                     }
                 }
                 if let Some(h) = sub_handle {
+                    h.thread().unpark();
                     let _ = h.join();
                 }
             });
@@ -2402,10 +2462,15 @@ impl PlatformDefaultInputObserver {
                         }
                     }
                     if !dirty.load(SeqCst) && !stop_bg.load(SeqCst) {
-                        thread::park_timeout(Duration::from_millis(500));
+                        if has_event_sub {
+                            thread::park();
+                        } else {
+                            thread::park_timeout(Duration::from_millis(500));
+                        }
                     }
                 }
                 if let Some(h) = sub_handle {
+                    h.thread().unpark();
                     let _ = h.join();
                 }
             });

@@ -1,8 +1,14 @@
-use crate::ordering::{ControlHandle, Failure, Item, Reader, Stop};
+use crate::{
+    ordering::{ControlHandle, Failure, Item, Reader, Stop},
+    stream_runtime::CallerWait,
+};
 use std::{
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
+        atomic::{
+            AtomicBool, AtomicU32,
+            Ordering::{Acquire, SeqCst},
+        },
     },
     thread::{self, JoinHandle, ThreadId},
     time::{Duration, Instant},
@@ -27,6 +33,7 @@ pub enum CompletionResult {
 
 struct Worker {
     identity: OnceLock<ThreadId>,
+    exited: AtomicBool,
     handle: Mutex<Option<JoinHandle<()>>>,
     joined: AtomicBool,
     failure: AtomicU32,
@@ -89,22 +96,44 @@ impl Completion {
         }
     }
     pub fn wait(&self, timeout: Duration) -> CompletionResult {
-        let started = Instant::now();
-        loop {
-            let elapsed = started.elapsed();
-            let result = self.poll(
-                elapsed.as_nanos().min(u64::MAX as u128) as u64,
-                timeout.as_nanos().min(u64::MAX as u128) as u64,
-            );
-            if result != CompletionResult::Pending {
-                return result;
-            }
-            thread::park_timeout(
-                timeout
-                    .saturating_sub(elapsed)
-                    .min(Duration::from_millis(1)),
-            );
+        if self.on_worker() {
+            return CompletionResult::SameWorker;
         }
+        if timeout.is_zero() {
+            return self.poll(0, 0);
+        }
+        let started = Instant::now();
+        let deadline_ns = timeout.as_nanos().min(u64::MAX as u128) as u64;
+        self.control.completion_signal().poll_without_cancel(
+            || started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+            |elapsed_ns| {
+                CallerWait::Bounded(Duration::from_nanos(deadline_ns.saturating_sub(elapsed_ns)))
+            },
+            |elapsed_ns| {
+                if let Some(worker) = &self.worker
+                    && worker.exited.load(Acquire)
+                    && !worker.joined.load(Acquire)
+                {
+                    let join_handle_opt = worker
+                        .handle
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take();
+                    if let Some(join_handle) = join_handle_opt {
+                        if join_handle.join().is_err() {
+                            worker.failure.store(
+                                crate::ordering::failure_code(Failure::CallbackPanic),
+                                SeqCst,
+                            );
+                            self.control.fail(Failure::CallbackPanic);
+                        }
+                        worker.joined.store(true, SeqCst);
+                    }
+                }
+                let result = self.poll(elapsed_ns, deadline_ns);
+                (result != CompletionResult::Pending).then_some(result)
+            },
+        )
     }
 }
 
@@ -124,9 +153,21 @@ impl CallbackStream {
         + Send
         + 'static,
     ) -> std::io::Result<Self> {
+        struct WorkerExitNotify {
+            worker: Arc<Worker>,
+            control: ControlHandle,
+        }
+        impl Drop for WorkerExitNotify {
+            fn drop(&mut self) {
+                self.worker.exited.store(true, SeqCst);
+                let _ = self.control.completion_signal().notify();
+            }
+        }
+
         let control = reader.control_handle();
         let worker = Arc::new(Worker {
             identity: OnceLock::new(),
+            exited: AtomicBool::new(false),
             handle: Mutex::new(None),
             joined: AtomicBool::new(false),
             failure: AtomicU32::new(0),
@@ -140,22 +181,32 @@ impl CallbackStream {
             completion: completion.clone(),
         };
         let worker_state = worker.clone();
+        let mut handle_guard = worker
+            .handle
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let handle = thread::Builder::new()
             .name("capture-delivery".into())
             .spawn(move || {
+                let _exit_notify = WorkerExitNotify {
+                    worker: worker_state.clone(),
+                    control: context.control.clone(),
+                };
                 let _ = worker_state.identity.set(thread::current().id());
                 loop {
-                    let (delivery, terminal) = match reader.next_item() {
-                        Some(item) => {
-                            let terminal = matches!(item, Item::Failed(_));
-                            (Delivery::Item(item), terminal)
-                        }
-                        None if reader.ended() => (Delivery::End, true),
-                        None => {
-                            thread::park_timeout(Duration::from_millis(1));
-                            continue;
-                        }
-                    };
+                    let (delivery, terminal) =
+                        context.control.delivery_signal().poll_without_cancel(
+                            || 0,
+                            |_| CallerWait::Unbounded,
+                            |_| match reader.next_item() {
+                                Some(item) => {
+                                    let terminal = matches!(item, Item::Failed(_));
+                                    Some((Delivery::Item(item), terminal))
+                                }
+                                None if reader.ended() => Some((Delivery::End, true)),
+                                None => None,
+                            },
+                        );
                     let frames = match &delivery {
                         Delivery::Item(Item::Audio(block)) => block.header().frames,
                         _ => 0,
@@ -189,10 +240,8 @@ impl CallbackStream {
                 drop(callback);
                 drop(reader);
             })?;
-        *worker
-            .handle
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(handle);
+        *handle_guard = Some(handle);
+        drop(handle_guard);
         Ok(Self {
             control,
             completion,

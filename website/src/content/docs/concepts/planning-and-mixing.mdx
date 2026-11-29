@@ -26,10 +26,10 @@ Ordered waterfall from lowest overhead to broadest software fallback (`start_lev
 
 ### Stage B — Session `CombineMode`
 - **`Auto` *(Default)*:**
-  - Single target with unity gain (`gain == 1.0`) and no `OutputConverter` $\rightarrow$ **`PassThrough`** (`0` extra copies, `0` mixer latency).
-  - Multiple `PipeWire` or `CoreAudio` tap targets combinable on one native graph $\rightarrow$ **`SharedNativeGraphMix`**.
-  - Heterogeneous targets (`[microphone(), find_app("Zoom")]`, cross-backend `[ScreenCaptureKit + CoreAudio]`, `[PipeWire + PulseAudio]`, non-unity `gain`, or `OutputConverter`) $\rightarrow$ **`CspaMixer`**.
-- **`NativeOnly`:** Requires `PassThrough` or `SharedNativeGraphMix`; fails explicitly if software mixing would be needed.
+  - Single target (including optional `OutputConverter`, static `gain`, or `silence_on_idle`) $\rightarrow$ **`PassThrough`** (`0` mixer reblocker hold, `0` steady-state allocations).
+  - Multiple `PipeWire` or `CoreAudio` tap targets combinable on one native graph (with uniform `gain`, optional `OutputConverter`, or `silence_on_idle`) $\rightarrow$ **`SharedNativeGraphMix`**.
+  - Heterogeneous targets (`[microphone(), find_app("Zoom")]`, cross-backend `[ScreenCaptureKit + CoreAudio]`, `[PipeWire + PulseAudio]`, or distinct per-target `gain`s) $\rightarrow$ **`CspaMixer`**.
+- **`NativeOnly`:** Requires pure native `PassThrough` or `SharedNativeGraphMix` without software post-processing; fails explicitly if software mixing or post-conversion would be needed.
 - **`CspaMixer` (`CSPA_MIXER` in Python/C11 wire enums):** Forces software mixing even for targets that could share a native graph (useful when you want per-target static `gain`, `InputStatusHandle` telemetry, or `SoftwareSummation` duplicate-target summing).
 
 ---
@@ -51,9 +51,11 @@ Mixing a USB microphone (`16 kHz` or `44.1 kHz` mono `I16` on its own crystal os
    - When an input already matches the mixer's working rate and stereo `F32` layout, normalization enters **`BYPASS`** (`is_identity_bypass == true`).
    - Otherwise (`InputConversionPolicy::AutoWhenMixing`, or rejected if `StrictNoResample`), a preallocated **`1025x64` 4-term Blackman-Harris polyphase windowed-sinc resampler** (`122.9 dB` stopband attenuation, exact integer modulo `P/Q` phase tracking) + ring `FrameReblocker` slices normalized audio into exact **`20 ms`** (`alignment_window_ms = 20`) blocks (`SYNC`).
 3. **Clock-Domain-Gated Slip/Repeat Drift Compensation:**
-   - Each backend stamps `Stamp.clock_domain`. When independent hardware clocks drift beyond `drift_threshold_ms` (`5 ms` default, `2 ms` hysteresis, `500 ms` hold), `CspaMixer` performs a **`64`-frame linear crossfade** slip/repeat adjustment (`drift_slips` counter) without pitch-warping or audible clicks.
-4. **Non-Finite Sample Sanitization & Idle Parking:**
-   - Sanitizes any `NaN` or `±Inf` float sample from misbehaving drivers to `0.0` (`nonfinite_samples` counter), leaves `F32` headroom unclamped by default (`clamp_f32 = false`), and either parks cleanly when all inputs are silent or synthesizes continuous silent blocks (`synthesized_silence = true`) when `silence_on_idle = true`.
+   - Each backend stamps `Stamp.clock_domain`. Only when **`2+` active inputs report distinct non-zero `Provenance::Native` hardware clock domains** and drift beyond `drift_threshold_ms` (`5 ms` default, `2 ms` hysteresis, `500 ms` hold) does `CspaMixer` perform a **`64`-frame linear crossfade** slip/repeat adjustment (`drift_slips` counter) without pitch-warping or audible clicks—guaranteeing `0` false drift slips on single-clock or synthetic streams.
+4. **Non-Finite Sanitization, Media-Horizon `idle_grace_ns` & Lossless Causal Tail Flush:**
+   - Sanitizes any `NaN` or `±Inf` float sample from misbehaving drivers to `0.0` (`nonfinite_samples` counter) and leaves `F32` headroom unclamped by default (`clamp_f32 = false`).
+   - When `silence_on_idle = true`, single-owner `OutputStage` tracks the live stream's **media horizon** ($\text{last\_arrival\_ns} + \text{last\_packet\_duration\_ns}$) plus `idle_grace_ns` (`30 ms` default, validated in `[5 ms, 500 ms]`) before entering wall-clock silence pacing—preventing `20 ms` `ScreenCaptureKit` or `PipeWire` callback jitter from splicing `10 ms` zero holes into active speech while immediately preempting synthesized silence the instant real PCM arrives.
+   - Before emitting `synthesized_silence = true` blocks or `Stop::Drain` `Eof`, `InputNormalizer` and `OutputConverter` flush their `32`-frame right-wing sinc lookahead tails (`synthesized_silence = false`) so utterance endings are never clipped.
 
 ---
 
@@ -72,7 +74,12 @@ Mixing a USB microphone (`16 kHz` or `44.1 kHz` mono `I16` on its own crystal os
     spk = cspa.default_output()
 
     # 1. Side-effect-free plan inspection:
-    mixer = cspa.MixerConfig(alignment_window_ms=20, drift_threshold_ms=5, silence_on_idle=True)
+    mixer = cspa.MixerConfig(
+        alignment_window_ms=20,
+        drift_threshold_ms=5,
+        silence_on_idle=True,
+        idle_grace_ns=30_000_000,
+    )
     req = cspa.request([mic, spk], combine_mode=cspa.CombineMode.CSPA_MIXER, mixer_config=mixer)
     plan = req.inspect()
     print("Combine:", plan.combine_resolution.value, "PCM RAM:", plan.estimated_pcm_bytes)
@@ -102,6 +109,7 @@ Mixing a USB microphone (`16 kHz` or `44.1 kHz` mono `I16` on its own crystal os
             .with_combine_mode(CombineMode::CspaMixer)
             .with_mixer_config(MixerConfig {
                 silence_on_idle: true,
+                idle_grace_ns: 30_000_000,
                 ..MixerConfig::default()
             });
 
@@ -130,7 +138,7 @@ Mixing a USB microphone (`16 kHz` or `44.1 kHz` mono `I16` on its own crystal os
         auto spk = cspa::Target::default_output().take_value();
 
         cspa::MixerConfig mixer;
-        mixer.set_silence_on_idle(true);
+        mixer.set_silence_on_idle(true).set_idle_grace_ns(30000000ULL);
 
         cspa::CaptureRequest req({mic, spk});
         req.set_combine_mode(cspa::CombineMode::CspaMixer)

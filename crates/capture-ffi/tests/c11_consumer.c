@@ -13,6 +13,15 @@ static uint32_t failing_callback(
     return CSPA_STATUS_CALLBACK_FAILURE;
 }
 
+static uint32_t ok_noop_callback(
+    const cspa_managed_read_outcome_record *outcome,
+    void *user_data
+) {
+    (void)outcome;
+    (void)user_data;
+    return CSPA_STATUS_OK;
+}
+
 static int g_context_released = 0;
 
 static void on_context_released(void *user_data) {
@@ -41,7 +50,8 @@ int main(int argc, char **argv) {
         "valid ABI must pass"
     );
     REQUIRE(cspa_abi_check(0u, 0u) == CSPA_STATUS_ABI_MISMATCH, "legacy schema_revision 0 must reject");
-    REQUIRE(cspa_abi_check(1u, 1u) == CSPA_STATUS_ABI_MISMATCH, "bad ABI major must reject");
+    REQUIRE(cspa_abi_check(0u, 1u) == CSPA_STATUS_ABI_MISMATCH, "stale schema_revision 1 must reject");
+    REQUIRE(cspa_abi_check(1u, 2u) == CSPA_STATUS_ABI_MISMATCH, "bad ABI major must reject");
 
     cspa_capture_target_record bad_target;
     memset(&bad_target, 0, sizeof(bad_target));
@@ -408,8 +418,24 @@ int main(int argc, char **argv) {
 
     cspa_mixer_config_record mix_cfg;
     REQUIRE(cspa_mixer_config_init(&mix_cfg) == CSPA_STATUS_OK, "mixer_config_init failed");
+    REQUIRE(mix_cfg.idle_grace_ns == 30000000ull, "default idle_grace_ns must equal 30ms");
     mix_cfg.silence_on_idle = 1u;
     mix_cfg.clamp_f32 = 1u;
+    mix_cfg.idle_grace_ns = 45000000ull;
+
+    cspa_mixer_config_record bad_mix_cfg = mix_cfg;
+    bad_mix_cfg.idle_grace_ns = 1000ull;
+    cspa_capture_request_record bad_mix_req;
+    REQUIRE(cspa_capture_request_init(&bad_mix_req, &t_def_out, 1ull) == CSPA_STATUS_OK, "bad_mix_req init failed");
+    bad_mix_req.mixer_config = &bad_mix_cfg;
+    cspa_plan_report_record bad_mix_rep;
+    memset(&bad_mix_rep, 0, sizeof(bad_mix_rep));
+    bad_mix_rep.struct_size = (uint32_t)sizeof(bad_mix_rep);
+    bad_mix_rep.schema_revision = CSPA_EXPERIMENTAL_SCHEMA_REVISION;
+    REQUIRE(
+        cspa_request_inspect(&bad_mix_req, &bad_mix_rep) == CSPA_STATUS_INVALID_ARGUMENT,
+        "out-of-range idle_grace_ns must reject with CSPA_STATUS_INVALID_ARGUMENT"
+    );
 
     cspa_output_converter_record conv_cfg;
     memset(&conv_cfg, 0, sizeof(conv_cfg));
@@ -558,6 +584,33 @@ int main(int argc, char **argv) {
         "cb_mgr wait_cleanup failed"
     );
     cspa_manager_release(cb_mgr);
+
+    /* Long-timeout (5000 ms) idle callback stops immediately via cb_cancel without polling. */
+    cspa_mixer_config_record idle_mix_cfg;
+    REQUIRE(cspa_mixer_config_init(&idle_mix_cfg) == CSPA_STATUS_OK, "idle_mix_cfg init failed");
+    idle_mix_cfg.silence_on_idle = 0u;
+    cspa_capture_request_record long_cb_req;
+    REQUIRE(cspa_capture_request_init(&long_cb_req, &t_def_out, 1ull) == CSPA_STATUS_OK, "long_cb_req init failed");
+    long_cb_req.combine_mode = CSPA_COMBINE_MODE_CSPA_MIXER;
+    long_cb_req.mixer_config = &idle_mix_cfg;
+
+    cspa_manager *long_cb_mgr = NULL;
+    REQUIRE(cspa_manager_open(&long_cb_req, &long_cb_mgr) == CSPA_STATUS_OK && long_cb_mgr != NULL, "long_cb_mgr open failed");
+    g_context_released = 0;
+    REQUIRE(
+        cspa_manager_start_callback(long_cb_mgr, 480ull, 5000ull, ok_noop_callback, NULL, on_context_released)
+            == CSPA_STATUS_OK,
+        "long_cb_mgr start_callback failed"
+    );
+    struct timespec ts_stop0, ts_stop1;
+    (void)timespec_get(&ts_stop0, TIME_UTC);
+    REQUIRE(cspa_manager_stop_callback(long_cb_mgr) == CSPA_STATUS_OK, "long_cb_mgr stop_callback failed");
+    (void)timespec_get(&ts_stop1, TIME_UTC);
+    int64_t stop_cb_ms = ((int64_t)(ts_stop1.tv_sec - ts_stop0.tv_sec) * 1000ll)
+        + ((int64_t)(ts_stop1.tv_nsec - ts_stop0.tv_nsec) / 1000000ll);
+    REQUIRE(g_context_released == 1, "long_cb_mgr context not released");
+    REQUIRE(stop_cb_ms < 50ll, "stop_callback with timeout_ms=5000 must complete in < 50 ms");
+    cspa_manager_release(long_cb_mgr);
 
     printf("C11_CONSUMER_OK\n");
     return 0;

@@ -26,14 +26,14 @@
 | ![Rust](https://img.shields.io/badge/Rust-1.88%2B-CE422B?style=for-the-badge&logo=rust&logoColor=white) | [![crates.io](https://img.shields.io/crates/v/capture-system-or-process-audio?label=crates.io&color=CE422B)](https://crates.io/crates/capture-system-or-process-audio) [![docs.rs](https://img.shields.io/docsrs/capture-system-or-process-audio?label=docs.rs)](https://docs.rs/capture-system-or-process-audio) | **[⚡ Quick Start ↓](#-rust-quick-start)** |
 | ![C++17](https://img.shields.io/badge/C%2B%2B-C%2B%2B17_RAII-00599C?style=for-the-badge&logo=cplusplus&logoColor=white) | [![CMake](https://img.shields.io/badge/CMake-Cspa%3A%3Acspa__ffi-064F8C?logo=cmake&logoColor=white)](https://github.com/s0d3s/capture-system-or-process-audio/releases/latest) | **[⚡ Quick Start ↓](#%EF%B8%8F-c17-quick-start-header-only-raii)** |
 | ![C11](https://img.shields.io/badge/C-C11_ABI-555555?style=for-the-badge&logo=c&logoColor=A8B9CC) | [![Prebuilt SDK](https://img.shields.io/github/v/release/s0d3s/capture-system-or-process-audio?include_prereleases&label=cspa--ffi%20SDK&color=555555)](https://github.com/s0d3s/capture-system-or-process-audio/releases/latest) | **[⚡ Quick Start ↓](#-c11-quick-start-stable-ffi-boundary)** |
-| ![Node.js](https://img.shields.io/badge/Node.js_%2F_TS-N--API-339933?style=for-the-badge&logo=nodedotjs&logoColor=white) | ![Planned](https://img.shields.io/badge/npm-planned-6e7681?logo=npm&logoColor=white) | **[🚧 Planned ↓](#drop-in-ecosystem-adapters--nodejs-sdk-planned--next-release)** |
+| ![Node.js](https://img.shields.io/badge/Node.js_%2F_TS-N--API-339933?style=for-the-badge&logo=nodedotjs&logoColor=white) | ![Planned](https://img.shields.io/badge/npm-planned-6e7681?logo=npm&logoColor=white) | **[🚧 Planned ↓](#drop-in-ecosystem-adapters--nodejs-sdk-planned)** |
 
   <p>
     <sub>
       <a href="https://s0d3s.github.io/capture-system-or-process-audio/"><b>Full Documentation &amp; API Reference</b></a> •
       <a href="#what-can-you-capture">Overview</a> •
       <a href="#interactive-studio-demo">Live TUI Demo</a> •
-      <a href="#drop-in-ecosystem-adapters--nodejs-sdk-planned--next-release">Drop-In Adapters Roadmap</a> •
+    <a href="#drop-in-ecosystem-adapters--nodejs-sdk-planned">Drop-In Adapters Roadmap</a> •
       <a href="#why-this-exists--beyond-pyaudiowpatch">Why Not PyAudioWPatch?</a> •
       <a href="#platform--backend-matrix">OS Support</a> •
       <a href="#recording-permissions">Permissions</a> •
@@ -394,13 +394,13 @@ int main(void) {
 
 ---
 
-## Drop-In Ecosystem `Adapters` & Node.js SDK *(Planned — Next Release)*
+## Drop-In Ecosystem `Adapters` & Node.js SDK *(Planned)*
 
-Today's initial release already connects cleanly to `NumPy` (`block.to_numpy(copy=False)`), `PyAudio` / `wave` (`memoryview(block)` + `OutputConverter`), `faster-whisper` (`16 kHz` mono `f32`), `asyncio`, Rust, and C/C++ pipelines.
+The library already connects cleanly to `NumPy` (`block.to_numpy(copy=False)`), `PyAudio` / `wave` (`memoryview(block)` + `OutputConverter`), `faster-whisper` (`16 kHz` mono `f32`), `asyncio`, Rust, and C/C++ pipelines.
 
-For the **next release**, we are shipping **zero-rewrite drop-in compatibility `adapters`** alongside first-class **Node.js / TypeScript / Electron** bindings so existing audio apps can swap in system, per-application, or mixed mic+app capture without rewriting their consumer loops:
+Planned **zero-rewrite drop-in compatibility `adapters`** and **Node.js / TypeScript / Electron** bindings aim to let existing audio apps use system, per-application, or mixed mic+app capture without rewriting their consumer loops:
 
-| Planned Feature (Next Release) | Target Ecosystem | What It Enables |
+| Planned Feature | Target Ecosystem | What It Enables |
 | --- | --- | --- |
 | **`PyAudio` & `PyAudioWPatch` Drop-In Adapter** | `pyaudio`, `pyaudiowpatch` | Familiar `Stream.read(num_frames, exception_on_overflow=...)` & `stream_callback` (`paInt16`, `paFloat32`, `paInt24`, `paInt32`) backed by cross-platform system, app, or mixed capture with `silence_on_idle=True` deadlock protection. |
 | **`python-sounddevice` Drop-In Adapter** | `sounddevice` (`InputStream`, `RawInputStream`, `rec`) | Exact 2D `(frames, channels)` NumPy pull & `CallbackFlags` push streams over any application, speaker, or mic+app mix. |

@@ -1,6 +1,7 @@
 use crate::{
     schema::{Format, Header, Loss},
     storage::{Block, OwnedBlock, Pool, StorageError},
+    stream_runtime::SignalCore,
 };
 use crossbeam_utils::atomic::AtomicCell;
 use std::sync::{
@@ -221,6 +222,8 @@ struct Shared {
     consumer_done: AtomicBool,
     terminal: OnceLock<TerminalDetails>,
     counters: Counters,
+    delivery_signal: SignalCore,
+    completion_signal: SignalCore,
 }
 
 impl Shared {
@@ -309,6 +312,14 @@ impl Drop for Publication<'_> {
     }
 }
 
+struct ProducerPublication<'a>(&'a Shared);
+impl Drop for ProducerPublication<'_> {
+    fn drop(&mut self) {
+        self.0.epoch.fetch_add(1, SeqCst);
+        let _ = self.0.delivery_signal.notify();
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Stop {
     #[default]
@@ -332,6 +343,7 @@ impl ControlHandle {
         if self.aborted() {
             self.discard_queued();
         }
+        let _ = self.shared.delivery_signal.notify();
     }
     pub fn aborted(&self) -> bool {
         self.shared.stop.load(SeqCst) == 2
@@ -345,12 +357,21 @@ impl ControlHandle {
     pub fn resources_done(&self) -> bool {
         self.shared.producer_done.load(SeqCst)
     }
+    #[inline]
+    pub(crate) fn delivery_signal(&self) -> &SignalCore {
+        &self.shared.delivery_signal
+    }
+    #[inline]
+    pub(crate) fn completion_signal(&self) -> &SignalCore {
+        &self.shared.completion_signal
+    }
     pub fn fail(&self, failure: Failure) {
         let _ = self
             .shared
             .failure
             .compare_exchange(0, failure_code(failure), SeqCst, SeqCst);
         self.shared.ended.store(true, SeqCst);
+        let _ = self.shared.delivery_signal.notify();
     }
     fn discard_queued(&self) {
         let _guard = self
@@ -382,6 +403,8 @@ struct ProducerCompletion(Arc<Shared>);
 impl Drop for ProducerCompletion {
     fn drop(&mut self) {
         self.0.producer_done.store(true, SeqCst);
+        let _ = self.0.delivery_signal.notify();
+        let _ = self.0.completion_signal.notify();
     }
 }
 
@@ -556,6 +579,8 @@ fn channel_impl(
         consumer_done: AtomicBool::new(false),
         terminal: OnceLock::new(),
         counters: Counters::default(),
+        delivery_signal: SignalCore::new(),
+        completion_signal: SignalCore::new(),
     });
     Ok((
         Producer {
@@ -593,7 +618,7 @@ impl Producer {
         }
         let shared = self.shared.clone();
         shared.epoch.fetch_add(1, SeqCst);
-        let _publication = Publication(&shared.epoch);
+        let _publication = ProducerPublication(&shared);
         shared.counters.input.fetch_add(frames as u64, SeqCst);
         shared.counters.discarded.fetch_add(frames as u64, SeqCst);
         self.last_sequence = Some(sequence);
@@ -618,6 +643,7 @@ impl Producer {
     }
     pub fn close(&mut self) {
         self.shared.ended.store(true, SeqCst);
+        let _ = self.shared.delivery_signal.notify();
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -655,13 +681,14 @@ impl Producer {
             });
         }
         self.shared.ended.store(true, SeqCst);
+        let _ = self.shared.delivery_signal.notify();
         Offer::Failed(failure_from_code(self.shared.failure.load(SeqCst)).unwrap_or(failure))
     }
 
     pub fn fail_capture(&mut self, failure: Failure) {
         let shared = self.shared.clone();
         shared.epoch.fetch_add(1, SeqCst);
-        let _publication = Publication(&shared.epoch);
+        let _publication = ProducerPublication(&shared);
         self.fail(failure);
     }
 
@@ -800,7 +827,7 @@ impl Producer {
         }
         let shared = self.shared.clone();
         shared.epoch.fetch_add(1, SeqCst);
-        let _publication = Publication(&shared.epoch);
+        let _publication = ProducerPublication(&shared);
         self.last_sequence = Some(sequence);
         self.segment = segment;
         let result = self.loss(
@@ -832,7 +859,7 @@ impl Producer {
         }
         let shared = self.shared.clone();
         shared.epoch.fetch_add(1, SeqCst);
-        let _publication = Publication(&shared.epoch);
+        let _publication = ProducerPublication(&shared);
         let generation = self
             .pool
             .prepare_generation(format.clone(), slots)
@@ -882,7 +909,7 @@ impl Producer {
     ) -> Offer {
         let shared = self.shared.clone();
         shared.epoch.fetch_add(1, SeqCst);
-        let _publication = Publication(&shared.epoch);
+        let _publication = ProducerPublication(&shared);
         if let Some(failure) = failure_from_code(self.shared.failure.load(SeqCst)) {
             return Offer::Failed(failure);
         }
@@ -1256,10 +1283,12 @@ impl Reader {
         {
             self.terminal_read = true;
             shared.consumer_done.store(true, SeqCst);
+            let _ = shared.completion_signal.notify();
             return Some(Item::Failed(failure));
         }
         if ended {
             shared.consumer_done.store(true, SeqCst);
+            let _ = shared.completion_signal.notify();
         }
         None
     }
@@ -1271,6 +1300,7 @@ impl Drop for Producer {
         if self.shared.stop.load(SeqCst) == 2 {
             self.control_handle().discard_queued();
         }
+        let _ = self.shared.delivery_signal.notify();
     }
 }
 impl Drop for Reader {
@@ -1289,5 +1319,6 @@ impl Drop for Reader {
             }
         }
         self.shared.consumer_done.store(true, SeqCst);
+        let _ = self.shared.completion_signal.notify();
     }
 }

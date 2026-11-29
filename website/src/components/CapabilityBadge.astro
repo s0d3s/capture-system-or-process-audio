@@ -8,7 +8,7 @@ const { status, label } = Astro.props;
 const defaultLabels = {
   supported: 'Supported',
   gated: 'OS-Version Gated',
-  planned: 'Planned — Next Release',
+  planned: 'Planned',
 };
 const text = label ?? defaultLabels[status];
 ---

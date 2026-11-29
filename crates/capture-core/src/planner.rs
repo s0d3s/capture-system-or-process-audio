@@ -126,6 +126,16 @@ impl CaptureRequest {
         self.output_converter.as_ref()
     }
 
+    /// Returns `true` when post-capture software output processing (`OutputConverter`, non-unit
+    /// per-target `gain`, `clamp_f32`, or `silence_on_idle`) must run in `OutputStage`.
+    #[inline]
+    pub fn needs_post_output_stage(&self) -> bool {
+        self.output_converter.is_some()
+            || self.mixer_config.silence_on_idle
+            || self.mixer_config.clamp_f32
+            || self.targets.iter().any(|t| !is_unit_gain(t.gain))
+    }
+
     #[inline]
     pub fn on_format_change(&self) -> OnFormatChange {
         self.on_format_change
@@ -386,7 +396,12 @@ impl CaptureRequest {
             .targets
             .iter()
             .any(|t| matches!(t.kind, TargetKind::DefaultInput | TargetKind::InputDevice));
-        let all_unit_gain = self.targets.iter().all(|t| is_unit_gain(t.gain));
+        let first_gain = self.targets[0].gain;
+        let all_uniform_gain = self
+            .targets
+            .iter()
+            .all(|t| (t.gain - first_gain).abs() <= UNIT_GAIN_TOLERANCE);
+        let needs_output_stage = self.needs_post_output_stage();
         let any_software_stream_mix = target_plans.iter().any(|p| {
             p.acquisition == TargetAcquisition::ProcessTree(ProcessTreeStrategy::SoftwareStreamMix)
         });
@@ -399,17 +414,15 @@ impl CaptureRequest {
         let combine_resolution = match self.combine_mode {
             CombineMode::CspaMixer => CombineResolution::CspaMixer,
             CombineMode::NativeOnly => {
-                if any_software_stream_mix {
+                if any_software_stream_mix || needs_output_stage {
                     return Err(CapabilityError::NotImplemented);
                 }
-                if self.targets.len() == 1 && all_unit_gain && self.output_converter.is_none() {
+                if self.targets.len() == 1 {
                     CombineResolution::PassThrough(first_backend)
                 } else if self.targets.len() > 1
                     && all_same_backend
                     && !any_input
-                    && all_unit_gain
                     && !has_duplicates
-                    && self.output_converter.is_none()
                     && matches!(first_backend, BackendId::PipeWire | BackendId::CoreAudio)
                     && all_proc_or_app
                 {
@@ -419,18 +432,13 @@ impl CaptureRequest {
                 }
             }
             CombineMode::Auto => {
-                if self.targets.len() == 1
-                    && all_unit_gain
-                    && self.output_converter.is_none()
-                    && !any_software_stream_mix
-                {
+                if self.targets.len() == 1 && !any_software_stream_mix {
                     CombineResolution::PassThrough(first_backend)
                 } else if self.targets.len() > 1
                     && all_same_backend
                     && !any_input
-                    && all_unit_gain
+                    && all_uniform_gain
                     && !has_duplicates
-                    && self.output_converter.is_none()
                     && matches!(first_backend, BackendId::PipeWire | BackendId::CoreAudio)
                     && all_proc_or_app
                 {
@@ -451,11 +459,12 @@ impl CaptureRequest {
         } else {
             0
         };
-        let converter_pcm_bytes = if self.output_converter.is_some() {
-            4 * 4096 * 8
-        } else {
-            0
-        };
+        let converter_pcm_bytes =
+            if self.output_converter.is_some() || (!uses_software_mixer && needs_output_stage) {
+                4 * 4096 * 8
+            } else {
+                0
+            };
         let estimated_pcm_bytes = self
             .targets
             .len()
@@ -1128,5 +1137,103 @@ mod tests {
                 .unwrap(),
             BTreeSet::from([PermissionKind::Microphone, PermissionKind::SystemAudio])
         );
+    }
+
+    #[test]
+    fn planner_preserves_passthrough_and_shared_native_graph_mix_with_output_stage() {
+        let conv_16k = OutputConverterConfig::new(
+            Format::new(
+                SampleType::I16,
+                ByteOrder::Little,
+                16_000,
+                1,
+                Layout::Known(Arc::from([Channel::Mono])),
+            )
+            .unwrap(),
+            DitherMode::Tpdf,
+        );
+
+        // Single target + OutputConverter / gain / silence_on_idle resolves to PassThrough in Auto
+        // and rejects honestly under NativeOnly.
+        let single_gain = CaptureTarget::default_output(DefaultDeviceMode::Follow)
+            .with_gain(0.5)
+            .unwrap();
+        let auto_single = CaptureRequest::single(single_gain)
+            .with_output_converter(Some(conv_16k.clone()))
+            .with_mixer_config(MixerConfig {
+                silence_on_idle: true,
+                ..MixerConfig::default()
+            });
+        assert!(auto_single.needs_post_output_stage());
+        let win_plan = auto_single.inspect_for_os(PlatformOs::Windows).unwrap();
+        assert_eq!(
+            win_plan.combine_resolution,
+            CombineResolution::PassThrough(BackendId::Wasapi)
+        );
+        assert!(!win_plan.uses_software_mixer);
+        assert!(win_plan.uses_output_converter);
+        assert_eq!(
+            auto_single
+                .with_combine_mode(CombineMode::NativeOnly)
+                .inspect_for_os(PlatformOs::Windows),
+            Err(PlanError::UnsupportedCapturePlan)
+        );
+
+        // 2+ homogeneous PipeWire / CoreAudio process targets with OutputConverter or uniform gain
+        // preserve SharedNativeGraphMix in Auto, while distinct per-target gains fall back to CspaMixer.
+        let p1 = CaptureTarget::process(
+            ProcessIdentity {
+                pid: 301,
+                generation: 3010,
+            },
+            ProcessScope::Tree,
+            OnRootExit::Stop,
+        )
+        .unwrap()
+        .with_gain(0.8)
+        .unwrap();
+        let p2 = CaptureTarget::process(
+            ProcessIdentity {
+                pid: 302,
+                generation: 3020,
+            },
+            ProcessScope::Tree,
+            OnRootExit::Stop,
+        )
+        .unwrap()
+        .with_gain(0.8)
+        .unwrap();
+        let multi_uniform =
+            CaptureRequest::new(vec![p1.clone(), p2]).with_output_converter(Some(conv_16k));
+        let linux_shared = multi_uniform.inspect_for_os(PlatformOs::Linux).unwrap();
+        assert_eq!(
+            linux_shared.combine_resolution,
+            CombineResolution::SharedNativeGraphMix(BackendId::PipeWire)
+        );
+        assert!(!linux_shared.uses_software_mixer);
+
+        let mac_shared = multi_uniform.inspect_for_os(PlatformOs::MacOs).unwrap();
+        assert_eq!(
+            mac_shared.combine_resolution,
+            CombineResolution::SharedNativeGraphMix(BackendId::CoreAudio)
+        );
+
+        let p2_diff_gain = CaptureTarget::process(
+            ProcessIdentity {
+                pid: 302,
+                generation: 3020,
+            },
+            ProcessScope::Tree,
+            OnRootExit::Stop,
+        )
+        .unwrap()
+        .with_gain(0.4)
+        .unwrap();
+        let multi_distinct_gain = CaptureRequest::new(vec![p1, p2_diff_gain]);
+        let linux_mixer = multi_distinct_gain
+            .inspect_for_os(PlatformOs::Linux)
+            .unwrap();
+        assert_eq!(linux_mixer.combine_resolution, CombineResolution::CspaMixer);
+        assert!(linux_mixer.uses_software_mixer);
     }
 }

@@ -539,6 +539,8 @@ public:
         (void)cspa_mixer_config_init(&record_);
     }
 
+    uint64_t idle_grace_ns() const noexcept { return record_.idle_grace_ns; }
+
     MixerConfig &set_clamp_f32(bool v) noexcept {
         record_.clamp_f32 = v ? 1u : 0u;
         return *this;
@@ -546,6 +548,11 @@ public:
 
     MixerConfig &set_silence_on_idle(bool v) noexcept {
         record_.silence_on_idle = v ? 1u : 0u;
+        return *this;
+    }
+
+    MixerConfig &set_idle_grace_ns(uint64_t ns) noexcept {
+        record_.idle_grace_ns = ns;
         return *this;
     }
 

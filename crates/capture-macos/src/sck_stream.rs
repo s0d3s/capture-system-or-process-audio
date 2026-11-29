@@ -14,8 +14,8 @@ use crate::core::{
     },
     storage::Pool,
     stream_runtime::{
-        EndReason, ReadySignal, StreamReadContext, poll_read_stream, poll_read_stream_into,
-        signal_stream_stop,
+        EndReason, ReadySignal, StreamReadContext, WorkerLifecycle, poll_read_stream,
+        poll_read_stream_into, signal_stream_stop,
     },
     traits::{AudioStreamBackend, CapabilityError, OpenableStreamBackend, TimingRequirement},
 };
@@ -26,12 +26,17 @@ use crate::coreaudio_stream::{
 };
 use crate::discovery::{query_macos_default_input_uid_now, query_macos_default_output_uid_now};
 use crate::proc_info::inspect_bsd_process;
+#[cfg(target_os = "macos")]
+use std::sync::Mutex;
 use std::sync::{
-    Arc, Mutex,
+    Arc,
     atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
 };
-use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+#[cfg(target_os = "macos")]
+use std::thread;
+use std::time::Duration;
+#[cfg(target_os = "macos")]
+use std::time::Instant;
 
 pub struct ScreenCaptureKitStream {
     format: Arc<Format>,
@@ -43,11 +48,18 @@ pub struct ScreenCaptureKitStream {
     stop: Arc<AtomicBool>,
     ready: Arc<ReadySignal>,
     ended: Arc<AtomicU32>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(target_os = "macos")]
+    exit_monitor: Option<Arc<crate::native_bridge::NativeProcExitMonitor>>,
+    lifecycle: WorkerLifecycle,
     _reservation: StorageReservation,
 }
 
 impl ScreenCaptureKitStream {
+    #[inline]
+    pub(crate) fn ready_signal(&self) -> &Arc<ReadySignal> {
+        &self.ready
+    }
+
     pub(crate) fn arm(&self) {
         self.armed.store(true, SeqCst);
     }
@@ -151,25 +163,29 @@ impl AudioStreamBackend for ScreenCaptureKitStream {
     fn stop(&self, mode: Stop) {
         let _ = self.ended.compare_exchange(0, 1, SeqCst, SeqCst);
         signal_stream_stop(&self.control, &self.stop, &self.ready, mode);
+        #[cfg(target_os = "macos")]
+        if let Some(ref mon) = self.exit_monitor {
+            mon.wake();
+        }
+        self.lifecycle.request_stop();
     }
 
     fn resources_done(&self) -> bool {
-        let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_some_and(JoinHandle::is_finished)
-            && guard.take().unwrap().join().is_err()
-        {
+        let done = self.lifecycle.is_complete();
+        if self.lifecycle.panicked() {
             self.control.fail(Failure::Backend);
         }
-        guard.is_none() && self.control.resources_done()
+        done && self.control.resources_done()
     }
 
     fn wait_cleanup(&self, timeout: Duration) -> bool {
         self.stop.store(true, SeqCst);
         self.ready.notify();
-        let started = Instant::now();
-        while !self.resources_done() && started.elapsed() < timeout {
-            thread::sleep(Duration::from_millis(1));
+        #[cfg(target_os = "macos")]
+        if let Some(ref mon) = self.exit_monitor {
+            mon.wake();
         }
+        let _ = self.lifecycle.wait(timeout);
         self.resources_done()
     }
 }
@@ -346,15 +362,20 @@ mod imp {
 
         let armed = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
+        let (spawner, exit_guard) = WorkerLifecycle::prepare(stop.clone());
         let ready = Arc::new(ReadySignal::new());
         let ended = Arc::new(AtomicU32::new(0));
+        let exit_monitor =
+            crate::native_bridge::NativeProcExitMonitor::open(target_identity.pid).map(Arc::new);
         let armed_worker = armed.clone();
         let stop_worker = stop.clone();
         let ready_worker = ready.clone();
         let ended_worker = ended.clone();
+        let exit_mon_worker = exit_monitor.clone();
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), CapabilityError>>(1);
 
         let worker = thread::spawn(move || {
+            let _exit_guard = exit_guard;
             let cb_ctx = Box::new(SckCallbackCtx {
                 armed: armed_worker,
                 producer: Mutex::new(producer),
@@ -401,12 +422,16 @@ mod imp {
                         break;
                     }
                 }
-                unsafe extern "C" {
-                    fn cspa_mac_pump_runloop_ms(ms: u32);
+                if stop_worker.load(SeqCst) {
+                    break;
                 }
-                // SAFETY: pumps `CFRunLoopGetCurrent()` for `10 ms` in default mode.
-                unsafe {
-                    cspa_mac_pump_runloop_ms(10);
+                if let Some(ref mon) = exit_mon_worker {
+                    if mon.wait_exit_or_wake() && !stop_worker.load(SeqCst) {
+                        let _ = ended_worker.compare_exchange(0, 2, SeqCst, SeqCst);
+                        break;
+                    }
+                } else {
+                    thread::park();
                 }
             }
 
@@ -420,6 +445,7 @@ mod imp {
             ready_worker.notify();
         });
 
+        let lifecycle = spawner.bind(worker);
         match init_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(())) => {
                 let control = reader.control_handle();
@@ -433,18 +459,23 @@ mod imp {
                     stop,
                     ready,
                     ended,
-                    worker: Mutex::new(Some(worker)),
+                    exit_monitor,
+                    lifecycle,
                     _reservation: retained_reservation,
                 })
             }
             Ok(Err(err)) => {
-                stop.store(true, SeqCst);
-                let _ = worker.join();
+                if let Some(ref mon) = exit_monitor {
+                    mon.wake();
+                }
+                let _ = lifecycle.wait(Duration::from_secs(5));
                 Err(err)
             }
             Err(_) => {
-                stop.store(true, SeqCst);
-                let _ = worker.join();
+                if let Some(ref mon) = exit_monitor {
+                    mon.wake();
+                }
+                let _ = lifecycle.wait(Duration::from_millis(500));
                 Err(CapabilityError::ServerUnavailable)
             }
         }
@@ -610,6 +641,15 @@ impl PlatformStream {
         }
 
         Err(first_err.unwrap_or(CapabilityError::NotImplemented))
+    }
+
+    #[inline]
+    pub(crate) fn ready_signal(&self) -> &Arc<ReadySignal> {
+        match self {
+            Self::CoreAudio(s) => s.ready_signal(),
+            Self::CoreAudioInput(s) => s.ready_signal(),
+            Self::ScreenCaptureKit(s) => s.ready_signal(),
+        }
     }
 
     pub(crate) fn arm(&self) {

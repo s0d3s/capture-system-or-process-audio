@@ -164,7 +164,11 @@ int main(int argc, char **argv) {
         : out_devs_res.value()[0];
 
     cspa::MixerConfig mix_cfg;
-    mix_cfg.set_silence_on_idle(true).set_clamp_f32(true);
+    REQUIRE(mix_cfg.idle_grace_ns() == 30000000ull, "MixerConfig default idle_grace_ns mismatch");
+    mix_cfg.set_silence_on_idle(true)
+        .set_clamp_f32(true)
+        .set_idle_grace_ns(45000000ull);
+    REQUIRE(mix_cfg.idle_grace_ns() == 45000000ull, "MixerConfig set_idle_grace_ns mismatch");
     cspa::OutputConverter conv_cfg(48000, 2, cspa::SampleFormat::F32);
 
     cspa::CaptureRequest req({pin_out, second_target});

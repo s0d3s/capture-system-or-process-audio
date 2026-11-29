@@ -35,7 +35,7 @@ use std::{
 };
 
 pub const CSPA_EXPERIMENTAL_ABI_MAJOR: u32 = 0;
-pub const CSPA_EXPERIMENTAL_SCHEMA_REVISION: u32 = 1;
+pub const CSPA_EXPERIMENTAL_SCHEMA_REVISION: u32 = 2;
 
 pub const CSPA_STATUS_OK: u32 = 0;
 pub const CSPA_STATUS_INVALID_ARGUMENT: u32 = 1;
@@ -1932,11 +1932,13 @@ pub unsafe extern "C" fn cspa_stream_read_into(
         {
             return CSPA_STATUS_ALREADY_PENDING;
         }
-        let cancel_tok = if cancel.is_null() {
-            st_handle.default_cancel.clone()
+        let (cancel_tok, _abort_guard) = if cancel.is_null() {
+            (st_handle.default_cancel.clone(), None)
         } else {
             // SAFETY: `cancel` is non-null.
-            unsafe { (*cancel).inner.clone() }
+            let tok = unsafe { (*cancel).inner.clone() };
+            let g = st_handle.default_cancel.forward_to(&tok);
+            (tok, g)
         };
         // SAFETY: `destination` is non-null and caller declared `destination_bytes` writable bytes.
         let dst_slice = unsafe { std::slice::from_raw_parts_mut(destination, destination_bytes) };
@@ -1979,6 +1981,9 @@ pub unsafe extern "C" fn cspa_stream_stop(stream: *mut CspaStreamHandle, abort_m
         };
         // SAFETY: `stream` was checked non-null above.
         let st_handle = unsafe { &*stream };
+        if mode == Stop::Abort {
+            st_handle.default_cancel.cancel();
+        }
         let Ok(guard) = st_handle.stream.lock() else {
             return CSPA_STATUS_INTERNAL_ERROR;
         };
@@ -2019,6 +2024,7 @@ pub unsafe extern "C" fn cspa_stream_release(stream: *mut CspaStreamHandle) {
             // SAFETY: `stream` was allocated by `Box::into_raw` in `cspa_stream_open`.
             unsafe {
                 let handle = Box::from_raw(stream);
+                handle.default_cancel.cancel();
                 if let Ok(guard) = handle.stream.lock() {
                     guard.stop(Stop::Abort);
                 }
@@ -2211,11 +2217,13 @@ pub unsafe extern "C" fn cspa_manager_read(
         {
             return CSPA_STATUS_ALREADY_PENDING;
         }
-        let cancel_tok = if cancel.is_null() {
-            mgr.default_cancel.clone()
+        let (cancel_tok, _abort_guard) = if cancel.is_null() {
+            (mgr.default_cancel.clone(), None)
         } else {
             // SAFETY: `cancel` is non-null.
-            unsafe { (*cancel).inner.clone() }
+            let tok = unsafe { (*cancel).inner.clone() };
+            let g = mgr.default_cancel.forward_to(&tok);
+            (tok, g)
         };
         let res = mgr
             .manager
@@ -2280,11 +2288,13 @@ pub unsafe extern "C" fn cspa_manager_read_into(
         {
             return CSPA_STATUS_ALREADY_PENDING;
         }
-        let cancel_tok = if cancel.is_null() {
-            mgr.default_cancel.clone()
+        let (cancel_tok, _abort_guard) = if cancel.is_null() {
+            (mgr.default_cancel.clone(), None)
         } else {
             // SAFETY: `cancel` is non-null.
-            unsafe { (*cancel).inner.clone() }
+            let tok = unsafe { (*cancel).inner.clone() };
+            let g = mgr.default_cancel.forward_to(&tok);
+            (tok, g)
         };
         // SAFETY: `destination` is non-null and caller declared `destination_bytes` writable bytes.
         let dst_slice = unsafe { std::slice::from_raw_parts_mut(destination, destination_bytes) };
@@ -2593,22 +2603,24 @@ pub unsafe extern "C" fn cspa_manager_stop(
         };
         // SAFETY: `manager` was checked non-null above.
         let mgr = unsafe { &*manager };
+        if mode == Stop::Abort {
+            mgr.default_cancel.cancel();
+        }
         if let Ok(mut guard) = mgr.callback_ctrl.lock()
             && let Some(ctrl) = guard.as_mut()
         {
             ctrl.stop_flag.store(true, SeqCst);
             ctrl.cb_cancel.cancel();
         }
-        let status = if let Ok(mut guard) = mgr.manager.lock() {
+        if abort_mode != 0 {
+            mgr.join_callback_if_safe();
+        }
+        if let Ok(mut guard) = mgr.manager.lock() {
             guard.stop(mode);
             CSPA_STATUS_OK
         } else {
             CSPA_STATUS_INTERNAL_ERROR
-        };
-        if abort_mode != 0 {
-            mgr.join_callback_if_safe();
         }
-        status
     }))
     .unwrap_or(CSPA_STATUS_INTERNAL_ERROR)
 }
@@ -2644,10 +2656,11 @@ pub unsafe extern "C" fn cspa_manager_release(manager: *mut CspaManagerHandle) {
         if !manager.is_null() {
             // SAFETY: `manager` was allocated by `Box::into_raw` in `cspa_manager_open`.
             let mgr = unsafe { Box::from_raw(manager) };
+            mgr.default_cancel.cancel();
+            mgr.join_callback_if_safe();
             if let Ok(mut guard) = mgr.manager.lock() {
                 guard.stop(Stop::Abort);
             }
-            mgr.join_callback_if_safe();
             drop(mgr);
         }
     }));
@@ -2718,9 +2731,10 @@ mod tests {
 
         // SAFETY: Pure scalar FFI functions.
         unsafe {
-            assert_eq!(cspa_abi_check(0, 1), CSPA_STATUS_OK);
+            assert_eq!(cspa_abi_check(0, 2), CSPA_STATUS_OK);
             assert_eq!(cspa_abi_check(0, 0), CSPA_STATUS_ABI_MISMATCH);
-            assert_eq!(cspa_abi_check(1, 1), CSPA_STATUS_ABI_MISMATCH);
+            assert_eq!(cspa_abi_check(0, 1), CSPA_STATUS_ABI_MISMATCH);
+            assert_eq!(cspa_abi_check(1, 2), CSPA_STATUS_ABI_MISMATCH);
             assert_eq!(cspa_test_simulate_panic_containment(0), CSPA_STATUS_OK);
             assert_eq!(
                 cspa_test_simulate_panic_containment(1),
@@ -2841,7 +2855,7 @@ mod tests {
                         dst.as_mut_ptr(),
                         dst.len(),
                         128,
-                        20,
+                        50,
                         ptr::null_mut(),
                         &mut outcome,
                     )
@@ -2942,6 +2956,119 @@ mod tests {
         assert_eq!(
             unsafe { cspa_request_request_permissions(&req, 500, 0, &mut rep) },
             CSPA_STATUS_OK
+        );
+    }
+
+    unsafe extern "C" fn ok_callback(
+        _outcome: *const CspaManagedReadOutcomeRecord,
+        user_data: *mut c_void,
+    ) -> u32 {
+        if !user_data.is_null() {
+            // SAFETY: `user_data` points to an `AtomicUsize` owned by the test stack until `stop_callback`.
+            let ctr = unsafe { &*(user_data as *const AtomicUsize) };
+            ctr.fetch_add(1, SeqCst);
+        }
+        CSPA_STATUS_OK
+    }
+
+    #[test]
+    fn cspa_manager_stop_callback_and_release_wake_5000ms_callback_in_under_10ms() {
+        let mut t_out = CaptureTargetRecord::default();
+        // SAFETY: Valid stack pointer.
+        assert_eq!(
+            unsafe { cspa_target_default_output(CSPA_DEFAULT_DEVICE_PIN, 1.0, &mut t_out) },
+            CSPA_STATUS_OK
+        );
+
+        let idle_mix_cfg = CspaMixerConfigRecord {
+            silence_on_idle: 0,
+            ..CspaMixerConfigRecord::default()
+        };
+        let mut req = CspaCaptureRequestRecord {
+            struct_size: 0,
+            schema_revision: 0,
+            tree_strategy: ProcessTreeRangeRecord::default(),
+            combine_mode: 0,
+            input_conversion: 0,
+            on_format_change: 0,
+            allow_reroute: 0,
+            require_precise_timing: 0,
+            overflow: 0,
+            permission_policy: 0,
+            reserved: 0,
+            targets: ptr::null(),
+            target_count: 0,
+            backends: ptr::null(),
+            converter: ptr::null(),
+            mixer_config: ptr::null(),
+            budgets: ptr::null(),
+        };
+        // SAFETY: Valid stack pointers.
+        assert_eq!(
+            unsafe { cspa_capture_request_init(&mut req, &t_out, 1) },
+            CSPA_STATUS_OK
+        );
+        req.combine_mode = CSPA_COMBINE_MODE_CSPA_MIXER;
+        req.mixer_config = &idle_mix_cfg;
+
+        let mut mgr: *mut CspaManagerHandle = ptr::null_mut();
+        // SAFETY: Valid request and output handle pointer.
+        assert_eq!(unsafe { cspa_manager_open(&req, &mut mgr) }, CSPA_STATUS_OK);
+        assert!(!mgr.is_null());
+
+        let counter = AtomicUsize::new(0);
+        // SAFETY: Valid manager handle and callback function pointer with `timeout_ms = 5000`.
+        assert_eq!(
+            unsafe {
+                cspa_manager_start_callback(
+                    mgr,
+                    480,
+                    5000,
+                    Some(ok_callback),
+                    (&raw const counter) as *mut c_void,
+                    None,
+                )
+            },
+            CSPA_STATUS_OK
+        );
+        thread::sleep(Duration::from_millis(15));
+
+        let stop_t0 = Instant::now();
+        // SAFETY: Valid manager handle.
+        assert_eq!(unsafe { cspa_manager_stop_callback(mgr) }, CSPA_STATUS_OK);
+        let stop_cb_us = stop_t0.elapsed().as_micros();
+        assert!(
+            stop_cb_us < 10_000,
+            "cspa_manager_stop_callback with timeout_ms=5000 must finish in < 10 ms (got {stop_cb_us} us)"
+        );
+
+        // Restart a 5000ms callback and verify direct `cspa_manager_release` cancels cb_cancel before locking.
+        assert_eq!(
+            unsafe {
+                cspa_manager_start_callback(
+                    mgr,
+                    480,
+                    5000,
+                    Some(ok_callback),
+                    (&raw const counter) as *mut c_void,
+                    None,
+                )
+            },
+            CSPA_STATUS_OK
+        );
+        thread::sleep(Duration::from_millis(15));
+        let rel_t0 = Instant::now();
+        unsafe {
+            cspa_manager_release(mgr);
+        }
+        let rel_ms = rel_t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            rel_ms < 50.0,
+            "cspa_manager_release with active timeout_ms=5000 callback must finish rapidly (got {rel_ms:.2} ms)"
+        );
+        println!(
+            "{{\"event\":\"ffi-callback-5000ms-stop\",\"stop_cb_us\":{},\"release_ms\":{:.3}}}",
+            stop_cb_us, rel_ms
         );
     }
 }

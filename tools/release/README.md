@@ -18,8 +18,8 @@ environment. `publish_crates.py` publishes to crates.io and should only be run
 with an authorized release token.
 
 Hosted release checks run the C and C++ consumers in `--headless` mode and filter
-the Rust facade test that opens audio devices. Windows jobs also filter two backend
-discovery tests that require a default output device. These checks do not verify
-live capture. Run the full backend and facade tests and consumers without
+the Rust facade and FFI tests that open audio devices. Windows jobs also filter two
+backend discovery tests that require a default output device. These checks do not verify
+live capture. Run the full backend, facade, and FFI tests and consumers without
 `--headless` on a host with an audio service, output device, and the required
 permissions.

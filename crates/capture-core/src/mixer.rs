@@ -21,6 +21,8 @@ struct InputSlot {
     state: ParticipationState,
     queue: VecDeque<MixerInputPacket>,
     recycle_buffers: Vec<Vec<f32>>,
+    last_stamp: Option<Stamp>,
+    subblock_buffered_frames: usize,
     dropped_frames: u64,
     clipped_samples: u64,
     nonfinite_samples: u64,
@@ -119,6 +121,8 @@ impl CspaMixer {
                 state: ParticipationState::Starting,
                 queue: VecDeque::with_capacity(config.max_input_slots),
                 recycle_buffers: make_recycle(),
+                last_stamp: None,
+                subblock_buffered_frames: 0,
                 dropped_frames: 0,
                 clipped_samples: 0,
                 nonfinite_samples: 0,
@@ -137,6 +141,8 @@ impl CspaMixer {
                 state: ParticipationState::Starting,
                 queue: VecDeque::with_capacity(config.max_input_slots),
                 recycle_buffers: make_recycle(),
+                last_stamp: None,
+                subblock_buffered_frames: 0,
                 dropped_frames: 0,
                 clipped_samples: 0,
                 nonfinite_samples: 0,
@@ -230,6 +236,8 @@ impl CspaMixer {
                     state: ParticipationState::Starting,
                     queue: VecDeque::with_capacity(self.config.max_input_slots),
                     recycle_buffers: Vec::new(),
+                    last_stamp: None,
+                    subblock_buffered_frames: 0,
                     dropped_frames: 0,
                     clipped_samples: 0,
                     nonfinite_samples: 0,
@@ -246,6 +254,8 @@ impl CspaMixer {
                     state: ParticipationState::Starting,
                     queue: VecDeque::with_capacity(self.config.max_input_slots),
                     recycle_buffers: Vec::new(),
+                    last_stamp: None,
+                    subblock_buffered_frames: 0,
                     dropped_frames: 0,
                     clipped_samples: 0,
                     nonfinite_samples: 0,
@@ -258,6 +268,8 @@ impl CspaMixer {
                     fresh.recycle_buffers.push(old_pkt.samples);
                 }
                 fresh.state = ParticipationState::Starting;
+                fresh.last_stamp = None;
+                fresh.subblock_buffered_frames = 0;
                 fresh.dropped_frames = 0;
                 fresh.clipped_samples = 0;
                 fresh.nonfinite_samples = 0;
@@ -348,6 +360,20 @@ impl CspaMixer {
     ) -> Result<(), Reason> {
         let slot = self.inputs.get_mut(index).ok_or(Reason::InvalidFormat)?;
         if slot.state != state {
+            if !matches!(state, ParticipationState::Active | ParticipationState::Late) {
+                slot.sustained_drift_since_ns = None;
+                slot.drift_armed = false;
+                slot.subblock_buffered_frames = 0;
+                if matches!(
+                    state,
+                    ParticipationState::Starting
+                        | ParticipationState::WaitingRelaunch
+                        | ParticipationState::Exited
+                        | ParticipationState::Failed(_)
+                ) {
+                    slot.last_stamp = None;
+                }
+            }
             slot.state = state;
             self.membership_version = self.membership_version.saturating_add(1);
             self.segment = self.segment.saturating_add(1);
@@ -355,8 +381,122 @@ impl CspaMixer {
         Ok(())
     }
 
+    #[inline]
+    pub fn set_subblock_buffered_frames(&mut self, index: usize, buffered_frames: usize) {
+        if let Some(slot) = self.inputs.get_mut(index) {
+            slot.subblock_buffered_frames = buffered_frames;
+        }
+    }
+
     pub fn queued_packets(&self, index: usize) -> usize {
         self.inputs.get(index).map_or(0, |s| s.queue.len())
+    }
+
+    #[inline]
+    pub fn slot_state(&self, index: usize) -> Option<ParticipationState> {
+        self.inputs.get(index).map(|s| s.state)
+    }
+
+    #[inline]
+    pub fn input_count(&self) -> usize {
+        self.inputs.len()
+    }
+
+    #[inline]
+    pub fn has_any_queued_input(&self) -> bool {
+        self.inputs.iter().any(|s| !s.queue.is_empty())
+    }
+
+    /// Returns `true` strictly when at least `2` inputs are actively participating (`Active | Late`)
+    /// and are NOT proven to share the exact same native `Stamp.clock_domain`.
+    pub fn is_cross_clock_drift_enabled(&self) -> bool {
+        let mut active_peers = 0usize;
+        let mut common_domain: Option<u64> = None;
+        let mut all_same_native_domain = true;
+        for slot in &self.inputs {
+            if !matches!(
+                slot.state,
+                ParticipationState::Active | ParticipationState::Late
+            ) {
+                continue;
+            }
+            active_peers += 1;
+            if let Some(stamp) = slot.last_stamp
+                && stamp.provenance == Provenance::Native
+                && stamp.clock_domain != 0
+            {
+                match common_domain {
+                    None => common_domain = Some(stamp.clock_domain),
+                    Some(dom) if dom != stamp.clock_domain => {
+                        all_same_native_domain = false;
+                    }
+                    Some(_) => {}
+                }
+            } else {
+                all_same_native_domain = false;
+            }
+        }
+        active_peers >= 2 && !all_same_native_domain
+    }
+
+    #[inline]
+    pub fn failed_inputs_mask(&self) -> u64 {
+        let mut mask = 0u64;
+        for (idx, slot) in self.inputs.iter().enumerate() {
+            if matches!(slot.state, ParticipationState::Failed(_)) {
+                mask |= 1u64 << idx;
+            }
+        }
+        mask
+    }
+
+    /// Returns `true` when the mixer must immediately emit a terminal `Eof` or `Failed` outcome
+    /// without waiting on peer alignment or idle silence deadlines.
+    pub fn is_terminal_or_fatal(&self) -> bool {
+        let mut any_failed = false;
+        let mut all_terminal = true;
+        for slot in &self.inputs {
+            match slot.state {
+                ParticipationState::Failed(_) => {
+                    any_failed = true;
+                }
+                ParticipationState::Exited => {}
+                _ => {
+                    all_terminal = false;
+                }
+            }
+        }
+        if any_failed && self.config.on_input_failure == OnInputFailure::Fail {
+            return true;
+        }
+        !self.has_any_queued_input() && all_terminal
+    }
+
+    /// Compute `(oldest_arrival_ns, deadline_ns)` for bounded peer alignment when at least one
+    /// input has queued packets and at least one peer in `ParticipationState::Active` is currently
+    /// empty. Peers in `Starting`, `WaitingRelaunch`, `Idle`, `Late`, `Exited`, or `Failed` never
+    /// delay ready audio (`0 ns` stall).
+    pub fn alignment_deadline_ns(&self) -> Option<(u64, u64)> {
+        let mut oldest_arrival_ns: Option<u64> = None;
+        let mut any_active_empty = false;
+        for slot in &self.inputs {
+            if let Some(front) = slot.queue.front() {
+                oldest_arrival_ns = Some(match oldest_arrival_ns {
+                    Some(prev) => prev.min(front.arrival_ns),
+                    None => front.arrival_ns,
+                });
+            } else if slot.state == ParticipationState::Active {
+                any_active_empty = true;
+            }
+        }
+        let oldest = oldest_arrival_ns?;
+        if !any_active_empty {
+            return None;
+        }
+        Some((
+            oldest,
+            oldest.saturating_add(self.config.alignment_window_ns),
+        ))
     }
 
     /// Push samples using the slot's preallocated recycle pool (`0` heap allocations in steady state).
@@ -395,6 +535,7 @@ impl CspaMixer {
             .unwrap_or_else(|| Vec::with_capacity(self.max_frames_per_block * ch));
         buf.clear();
         buf.extend_from_slice(samples);
+        slot.last_stamp = timestamp;
         slot.queue.push_back(MixerInputPacket {
             samples: buf,
             frames,
@@ -436,11 +577,57 @@ impl CspaMixer {
                 slot.recycle_buffers.push(evicted.samples);
             }
         }
+        slot.last_stamp = packet.timestamp;
         slot.queue.push_back(packet);
         if slot.state != ParticipationState::Active {
             slot.state = ParticipationState::Active;
             self.membership_version = self.membership_version.saturating_add(1);
         }
+        Ok(())
+    }
+
+    /// Execute a linear `drift_crossfade_frames` ramp from `primary` into `shifted` on `index`
+    /// and record `1` drift adjustment without mutating the positive queue-lead hold timer.
+    pub fn crossfade_and_record_drift_slip(
+        &mut self,
+        index: usize,
+        primary: &[f32],
+        shifted: &[f32],
+        out: &mut [f32],
+    ) -> Result<(), Reason> {
+        let ch = usize::from(self.format.channels());
+        if primary.len() != shifted.len()
+            || primary.len() != out.len()
+            || !primary.len().is_multiple_of(ch)
+        {
+            return Err(Reason::IncompleteFrame);
+        }
+        let ramp_frames = self.config.drift_crossfade_frames;
+        let slot = self.inputs.get_mut(index).ok_or(Reason::InvalidFormat)?;
+        let frames = primary.len() / ch;
+        let actual_ramp = ramp_frames.min(frames);
+        for frame in 0..frames {
+            let weight = if actual_ramp == 0 || frame >= actual_ramp {
+                1.0_f64
+            } else {
+                (frame as f64) / (actual_ramp as f64)
+            };
+            for c in 0..ch {
+                let s_i = frame * ch + c;
+                let a = if primary[s_i].is_finite() {
+                    f64::from(primary[s_i])
+                } else {
+                    0.0
+                };
+                let b = if shifted[s_i].is_finite() {
+                    f64::from(shifted[s_i])
+                } else {
+                    0.0
+                };
+                out[s_i] = ((1.0 - weight) * a + weight * b) as f32;
+            }
+        }
+        slot.drift_slips = slot.drift_slips.saturating_add(1);
         Ok(())
     }
 
@@ -578,18 +765,8 @@ impl CspaMixer {
         }
 
         if !any_queued {
-            if !self.config.silence_on_idle {
-                self.parked_idle = true;
-                return Ok((MixStepOutcome::ParkedIdle, MixedBlockMetadata::default()));
-            }
-            out_samples[..total_samples].fill(0.0);
-            let meta = MixedBlockMetadata {
-                membership_version: self.membership_version,
-                failed_inputs: failed_mask,
-                synthesized_silence: true,
-                ..Default::default()
-            };
-            return Ok((MixStepOutcome::Produced(frames), meta));
+            self.parked_idle = true;
+            return Ok((MixStepOutcome::ParkedIdle, MixedBlockMetadata::default()));
         }
 
         if self.parked_idle {
@@ -616,14 +793,15 @@ impl CspaMixer {
         let mut active_contributors = 0usize;
         let rate_hz = u64::from(self.format.rate().max(1));
         let max_recycle = self.config.max_input_slots + 2;
-        let min_active_q = self
+        let cross_clock_drift_enabled = self.is_cross_clock_drift_enabled();
+        let min_active_avail_frames = self
             .inputs
             .iter()
             .filter(|s| !s.queue.is_empty())
-            .map(|s| s.queue.len())
+            .map(|s| s.queue.len() * frames + s.subblock_buffered_frames)
             .min()
-            .unwrap_or(1)
-            .max(1);
+            .unwrap_or(frames)
+            .max(frames);
 
         for (idx, slot) in self.inputs.iter_mut().enumerate() {
             let Some(mut pkt) = slot.queue.pop_front() else {
@@ -651,60 +829,68 @@ impl CspaMixer {
                 self.membership_version = self.membership_version.saturating_add(1);
             }
 
-            // Automatic queue-excess slip correction when sustained lead >= `drift_threshold_ns`
-            let excess_packets = (slot.queue.len() + 1).saturating_sub(min_active_q);
-            let lead_ns =
-                ((excess_packets * frames) as u64).saturating_mul(1_000_000_000) / rate_hz;
+            // Cross-clock queue-excess slip correction when >= 2 active peers do not share a
+            // native clock_domain and sustained lead >= `drift_threshold_ns`.
             let mut used_drift_scratch = false;
-            if lead_ns >= self.config.drift_threshold_ns && !slot.queue.is_empty() {
-                let since = *slot.sustained_drift_since_ns.get_or_insert(now_ns);
-                if now_ns.saturating_sub(since) >= self.config.drift_hold_ns
-                    && slot
-                        .queue
-                        .front()
-                        .is_some_and(|next_pkt| next_pkt.frames == frames)
-                    && let Some(mut pkt_next) = slot.queue.pop_front()
-                {
-                    let actual_ramp = self.config.drift_crossfade_frames.min(frames);
-                    for frame in 0..frames {
-                        let weight = if actual_ramp == 0 || frame >= actual_ramp {
-                            1.0_f64
-                        } else {
-                            (frame as f64) / (actual_ramp as f64)
-                        };
-                        for c in 0..ch {
-                            let s_i = frame * ch + c;
-                            let a = if pkt.samples[s_i].is_finite() {
-                                f64::from(pkt.samples[s_i])
-                            } else {
-                                0.0
-                            };
-                            let b = if pkt_next.samples[s_i].is_finite() {
-                                f64::from(pkt_next.samples[s_i])
-                            } else {
-                                0.0
-                            };
-                            self.drift_scratch[s_i] = ((1.0 - weight) * a + weight * b) as f32;
-                        }
-                    }
-                    pkt.timestamp = pkt_next.timestamp;
-                    if pkt_next.samples.capacity() >= self.max_frames_per_block * ch
-                        && slot.recycle_buffers.len() < max_recycle
+            if cross_clock_drift_enabled {
+                let slot_avail_frames =
+                    (slot.queue.len() + 1) * frames + slot.subblock_buffered_frames;
+                let excess_frames = slot_avail_frames.saturating_sub(min_active_avail_frames);
+                let lead_ns = (excess_frames as u64).saturating_mul(1_000_000_000) / rate_hz;
+                if lead_ns >= self.config.drift_threshold_ns && !slot.queue.is_empty() {
+                    let since = *slot.sustained_drift_since_ns.get_or_insert(now_ns);
+                    if now_ns.saturating_sub(since) >= self.config.drift_hold_ns
+                        && slot
+                            .queue
+                            .front()
+                            .is_some_and(|next_pkt| next_pkt.frames == frames)
+                        && let Some(mut pkt_next) = slot.queue.pop_front()
                     {
-                        pkt_next.samples.clear();
-                        slot.recycle_buffers.push(pkt_next.samples);
+                        let actual_ramp = self.config.drift_crossfade_frames.min(frames);
+                        for frame in 0..frames {
+                            let weight = if actual_ramp == 0 || frame >= actual_ramp {
+                                1.0_f64
+                            } else {
+                                (frame as f64) / (actual_ramp as f64)
+                            };
+                            for c in 0..ch {
+                                let s_i = frame * ch + c;
+                                let a = if pkt.samples[s_i].is_finite() {
+                                    f64::from(pkt.samples[s_i])
+                                } else {
+                                    0.0
+                                };
+                                let b = if pkt_next.samples[s_i].is_finite() {
+                                    f64::from(pkt_next.samples[s_i])
+                                } else {
+                                    0.0
+                                };
+                                self.drift_scratch[s_i] = ((1.0 - weight) * a + weight * b) as f32;
+                            }
+                        }
+                        pkt.timestamp = pkt_next.timestamp;
+                        slot.last_stamp = pkt.timestamp;
+                        if pkt_next.samples.capacity() >= self.max_frames_per_block * ch
+                            && slot.recycle_buffers.len() < max_recycle
+                        {
+                            pkt_next.samples.clear();
+                            slot.recycle_buffers.push(pkt_next.samples);
+                        }
+                        slot.drift_slips = slot.drift_slips.saturating_add(1);
+                        slot.sustained_drift_since_ns = Some(now_ns);
+                        slot.drift_armed = false;
+                        used_drift_scratch = true;
                     }
-                    slot.drift_slips = slot.drift_slips.saturating_add(1);
-                    slot.sustained_drift_since_ns = Some(now_ns);
+                } else if lead_ns
+                    <= self
+                        .config
+                        .drift_threshold_ns
+                        .saturating_sub(self.config.drift_hysteresis_ns)
+                {
+                    slot.sustained_drift_since_ns = None;
                     slot.drift_armed = false;
-                    used_drift_scratch = true;
                 }
-            } else if lead_ns
-                <= self
-                    .config
-                    .drift_threshold_ns
-                    .saturating_sub(self.config.drift_hysteresis_ns)
-            {
+            } else {
                 slot.sustained_drift_since_ns = None;
                 slot.drift_armed = false;
             }
@@ -957,14 +1143,33 @@ mod tests {
         let (parked, _) = mixer.mix_block_into(64, 10_000_000, 0, &mut out).unwrap();
         assert_eq!(parked, MixStepOutcome::ParkedIdle);
 
+        // CspaMixer always delegates silence_on_idle synthesis to OutputStage (`ParkedIdle`),
+        // advancing its continuity segment when real audio resumes.
         config.silence_on_idle = true;
         let mut idle_mixer =
             CspaMixer::new(fmt.clone(), &[t1.clone(), t2.clone()], config, 64).unwrap();
-        let (synth, synth_meta) = idle_mixer
+        assert_eq!(idle_mixer.segment(), 1);
+        let (idle_out, _) = idle_mixer
             .mix_block_into(64, 10_000_000, 0, &mut out)
             .unwrap();
-        assert_eq!(synth, MixStepOutcome::Produced(64));
-        assert!(synth_meta.synthesized_silence);
+        assert_eq!(idle_out, MixStepOutcome::ParkedIdle);
+        idle_mixer
+            .push_input_packet(
+                0,
+                MixerInputPacket {
+                    samples: vec![0.5_f32; 128],
+                    frames: 64,
+                    timestamp: None,
+                    arrival_ns: 20_000_000,
+                },
+            )
+            .unwrap();
+        let (resumed_out, resumed_meta) = idle_mixer
+            .mix_block_into(64, 20_000_000, 0, &mut out)
+            .unwrap();
+        assert_eq!(resumed_out, MixStepOutcome::Produced(64));
+        assert!(!resumed_meta.synthesized_silence);
+        assert_eq!(idle_mixer.segment(), 2);
 
         let prim = vec![0.25_f32; 128];
         let shft = vec![0.75_f32; 128];
@@ -1080,5 +1285,170 @@ mod tests {
         }
         assert_eq!(mixer.input_diagnostics()[1].drift_slips, 1);
         assert_eq!(mixer.queued_packets(1), 0);
+    }
+
+    #[test]
+    fn alignment_deadline_skips_starting_peers_and_arms_only_for_active_peers() {
+        let fmt = test_format();
+        let t1 = target(10, 1.0);
+        let t2 = target(20, 1.0);
+        let cfg = MixerConfig {
+            alignment_window_ns: 20_000_000,
+            ..MixerConfig::default()
+        };
+        let mut mixer = CspaMixer::new(fmt, &[t1, t2], cfg, 4).unwrap();
+        assert!(!mixer.has_any_queued_input());
+        assert!(!mixer.is_terminal_or_fatal());
+        assert_eq!(mixer.alignment_deadline_ns(), None);
+
+        // Slot 0 receives its first packet (`Starting -> Active`), while Slot 1 is still `Starting`.
+        // `alignment_deadline_ns()` must return `None` (`0 ns` delay on `Starting` peer).
+        mixer
+            .push_input_packet(
+                0,
+                MixerInputPacket {
+                    samples: vec![0.5_f32; 8],
+                    frames: 4,
+                    timestamp: None,
+                    arrival_ns: 10_000_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(mixer.slot_state(0), Some(ParticipationState::Active));
+        assert_eq!(mixer.slot_state(1), Some(ParticipationState::Starting));
+        assert_eq!(mixer.alignment_deadline_ns(), None);
+
+        // Once Slot 1 becomes `Active` and then falls empty while Slot 0 has a packet,
+        // `alignment_deadline_ns()` arms at `arrival_ns + alignment_window_ns`.
+        mixer
+            .push_input_packet(
+                1,
+                MixerInputPacket {
+                    samples: vec![0.25_f32; 8],
+                    frames: 4,
+                    timestamp: None,
+                    arrival_ns: 11_000_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(mixer.alignment_deadline_ns(), None);
+        let mut out = vec![0.0_f32; 8];
+        let (step, _) = mixer.mix_block_into(4, 12_000_000, 0, &mut out).unwrap();
+        assert_eq!(step, MixStepOutcome::Produced(4));
+
+        mixer
+            .push_input_packet(
+                0,
+                MixerInputPacket {
+                    samples: vec![0.5_f32; 8],
+                    frames: 4,
+                    timestamp: None,
+                    arrival_ns: 25_000_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            mixer.alignment_deadline_ns(),
+            Some((25_000_000, 45_000_000))
+        );
+
+        // Once the window expires (`oldest_wait_ns >= 20_000_000`), mixing marks Slot 1 `Late`,
+        // and subsequent blocks with Slot 1 still silent incur `0 ns` alignment wait (`None`).
+        let (_, late_meta) = mixer
+            .mix_block_into(4, 45_000_000, 20_000_000, &mut out)
+            .unwrap();
+        assert_eq!(late_meta.late_inputs, 0b10);
+        assert_eq!(mixer.slot_state(1), Some(ParticipationState::Late));
+
+        mixer
+            .push_input_packet(
+                0,
+                MixerInputPacket {
+                    samples: vec![0.5_f32; 8],
+                    frames: 4,
+                    timestamp: None,
+                    arrival_ns: 55_000_000,
+                },
+            )
+            .unwrap();
+        assert_eq!(mixer.alignment_deadline_ns(), None);
+    }
+
+    #[test]
+    fn cspa_mixer_suppresses_single_source_and_same_clock_domain_drift_slips() {
+        let fmt = test_format();
+        let t1 = target(10, 1.0);
+        let t2 = target(20, 1.0);
+        let blk = vec![0.25_f32; 960];
+        let mut out = vec![0.0_f32; 960];
+
+        // 1. Lone target with constant 2-packet cushion over 200 blocks -> 0 slips.
+        let mut lone = CspaMixer::new(
+            fmt.clone(),
+            std::slice::from_ref(&t1),
+            MixerConfig::default(),
+            480,
+        )
+        .unwrap();
+        lone.push_input_samples(0, &blk, 480, None, 0).unwrap();
+        for step in 1..=200u64 {
+            let now_ns = step * 10_000_000;
+            lone.push_input_samples(0, &blk, 480, None, now_ns).unwrap();
+            assert!(!lone.is_cross_clock_drift_enabled());
+            let (r, _) = lone.mix_block_into(480, now_ns, 0, &mut out).unwrap();
+            assert_eq!(r, MixStepOutcome::Produced(480));
+        }
+        assert_eq!(lone.input_diagnostics()[0].drift_slips, 0);
+        assert_eq!(lone.queued_packets(0), 1);
+
+        // 2. [Active + Starting/Idle] session with 2-packet cushion -> 0 slips.
+        let mut quiet_peer = CspaMixer::new(
+            fmt.clone(),
+            &[t1.clone(), t2.clone()],
+            MixerConfig::default(),
+            480,
+        )
+        .unwrap();
+        quiet_peer
+            .push_input_samples(0, &blk, 480, None, 0)
+            .unwrap();
+        for step in 1..=100u64 {
+            let now_ns = step * 10_000_000;
+            quiet_peer
+                .push_input_samples(0, &blk, 480, None, now_ns)
+                .unwrap();
+            assert!(!quiet_peer.is_cross_clock_drift_enabled());
+            let _ = quiet_peer.mix_block_into(480, now_ns, 0, &mut out).unwrap();
+        }
+        assert_eq!(quiet_peer.input_diagnostics()[0].drift_slips, 0);
+
+        // 3. Two active streams sharing native clock_domain == 1 (even with uncertainty_ns: None,
+        //    matching live WASAPI Process_Loopback / PipeWire / CoreAudio) and 1-packet startup
+        //    offset -> 0 slips.
+        let mut same_dom = CspaMixer::new(fmt, &[t1, t2], MixerConfig::default(), 480).unwrap();
+        let dom1_stamp = Some(Stamp {
+            ticks: 100_000,
+            ticks_per_second: 10_000_000,
+            clock_domain: 1,
+            provenance: Provenance::Native,
+            uncertainty_ns: None,
+        });
+        same_dom
+            .push_input_samples(1, &blk, 480, dom1_stamp, 0)
+            .unwrap();
+        for step in 1..=100u64 {
+            let now_ns = step * 10_000_000;
+            same_dom
+                .push_input_samples(0, &blk, 480, dom1_stamp, now_ns)
+                .unwrap();
+            same_dom
+                .push_input_samples(1, &blk, 480, dom1_stamp, now_ns)
+                .unwrap();
+            assert!(!same_dom.is_cross_clock_drift_enabled());
+            let _ = same_dom.mix_block_into(480, now_ns, 0, &mut out).unwrap();
+        }
+        assert_eq!(same_dom.input_diagnostics()[0].drift_slips, 0);
+        assert_eq!(same_dom.input_diagnostics()[1].drift_slips, 0);
+        assert_eq!(same_dom.queued_packets(1), 1);
     }
 }

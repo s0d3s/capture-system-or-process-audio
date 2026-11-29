@@ -197,7 +197,8 @@ def render_diagnostics(
             catalog = cspa_mod.discover_query(query)
         except Exception as exc:
             title = _paint(f"Backend: {bk.value}", "1;36", color=color)
-            status = _paint(f"0 CaptureTargets — unavailable ({exc})", "33", color=color)
+            dash = "—" if unicode_box else "--"
+            status = _paint(f"0 CaptureTargets {dash} unavailable ({exc})", "33", color=color)
             out_lines.append(f"{title} ({role}) {sep_dot.strip()} {status}")
             continue
 

@@ -53,6 +53,7 @@ pub enum ClickAction {
     CycleDither,
     ToggleFormatConverter,
     ToggleSilenceOnIdle,
+    CycleIdleGrace,
     CycleOverflowPolicy,
     ToggleSyntheticSignal,
     ToggleLiveMonitor,

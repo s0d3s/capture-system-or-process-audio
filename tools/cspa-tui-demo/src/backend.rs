@@ -1,11 +1,11 @@
 use capture_system_or_process_audio::{
-    BackendId, Backends, ByteOrder, CapabilityError, CaptureManager, CapturePlanReport,
-    CaptureRequest, CaptureTarget, Channel, Discovery, DiscoveryQuery, Format,
+    BackendId, Backends, ByteOrder, Cancellation, CapabilityError, CaptureManager,
+    CapturePlanReport, CaptureRequest, CaptureTarget, Channel, Discovery, DiscoveryQuery, Format,
     InputDiagnosticSnapshot, Layout, MixedBlockMetadata, Overflow, PartialReason,
     ParticipationState, PermissionKind, PermissionReport, PlatformOs, ProcessTreeRange, SampleType,
     Stop, TargetCatalog, TargetKind, TimingRequirement, check_permission_kinds,
-    check_permissions_with_backends, check_request_permissions, planner,
-    request_for_capture_request, request_permission_kinds,
+    check_permissions_with_backends, check_request_permissions, core::stream_runtime::ReadySignal,
+    planner, request_for_capture_request, request_permission_kinds,
 };
 use std::collections::VecDeque;
 use std::sync::{
@@ -281,6 +281,14 @@ impl InputTelemetryRow {
     }
 }
 
+pub struct ReadChunkMeta {
+    pub frames: usize,
+    pub format: Format,
+    pub metadata: MixedBlockMetadata,
+    pub reason: PartialReason,
+    pub eof: bool,
+}
+
 pub struct ReadChunkOutcome {
     pub frames: usize,
     pub pcm_bytes: Vec<u8>,
@@ -303,6 +311,8 @@ pub enum PlatformCaptureSession {
         targets_count: usize,
         phase: f32,
         sequence: u64,
+        ready: ReadySignal,
+        next_emit: Option<Instant>,
         stopped: bool,
     },
 }
@@ -343,6 +353,8 @@ impl PlatformCaptureSession {
             targets_count,
             phase: 0.0,
             sequence: 0,
+            ready: ReadySignal::new(),
+            next_emit: None,
             stopped: false,
         })
     }
@@ -372,12 +384,14 @@ impl PlatformCaptureSession {
                 targets,
                 targets_count,
                 sequence,
+                next_emit,
                 ..
             } => {
                 *format = desired_fallback;
                 *targets = request.targets().to_vec();
                 *targets_count = targets.len().max(1);
                 *sequence = sequence.saturating_add(1);
+                *next_emit = None;
                 Ok(())
             }
             Self::Live {
@@ -416,11 +430,14 @@ impl PlatformCaptureSession {
         }
     }
 
-    pub fn read_next(
+    pub fn read_next_into(
         &mut self,
         requested_frames: usize,
         timeout: Duration,
-    ) -> Result<ReadChunkOutcome, String> {
+        cancel: Cancellation,
+        pcm_bytes: &mut Vec<u8>,
+        input_rows: &mut Vec<InputTelemetryRow>,
+    ) -> Result<ReadChunkMeta, String> {
         match self {
             Self::Live {
                 manager,
@@ -428,37 +445,54 @@ impl PlatformCaptureSession {
                 last_active_at,
                 ..
             } => {
+                let req_frames = requested_frames.max(1);
+                let mut needed = req_frames.saturating_mul(format.bytes_per_frame());
+                if pcm_bytes.len() < needed {
+                    pcm_bytes.resize(needed, 0);
+                }
                 let mut res = manager
-                    .read(requested_frames, timeout)
+                    .read_into_with_cancel(
+                        &mut pcm_bytes[..needed],
+                        req_frames,
+                        timeout,
+                        cancel.clone(),
+                    )
                     .map_err(|e| format!("{e:?}"))?;
                 if res.reason == PartialReason::Boundary {
                     *format = resolve_manager_output_format(manager, format);
+                    needed = req_frames.saturating_mul(format.bytes_per_frame());
+                    if pcm_bytes.len() < needed {
+                        pcm_bytes.resize(needed, 0);
+                    }
                     res = manager
-                        .read(requested_frames, timeout)
+                        .read_into_with_cancel(
+                            &mut pcm_bytes[..needed],
+                            req_frames,
+                            timeout,
+                            cancel,
+                        )
                         .map_err(|e| format!("{e:?}"))?;
                 }
                 *format = resolve_manager_output_format(manager, format);
+                pcm_bytes.truncate((res.copies.bytes as usize).min(pcm_bytes.len()));
 
-                let mut pcm_bytes = Vec::new();
-                for slice in &res.chunks {
-                    pcm_bytes.extend_from_slice(slice.bytes());
-                }
                 let eof = res.reason == PartialReason::Eof;
-                if res.frames > 0 {
+                let is_synth_silence = manager
+                    .last_block_metadata()
+                    .is_some_and(|m| m.synthesized_silence);
+                if res.frames > 0 && !is_synth_silence {
                     *last_active_at = Some(Instant::now());
                 }
                 let recently_active = !eof
-                    && (res.frames > 0
+                    && ((res.frames > 0 && !is_synth_silence)
                         || last_active_at.is_some_and(|t| t.elapsed() < PASSTHROUGH_ACTIVE_HOLD));
 
-                let mut input_rows: Vec<InputTelemetryRow> = manager
-                    .input_handles()
-                    .iter()
-                    .filter_map(|h| {
-                        let snap = h.snapshot()?;
+                input_rows.clear();
+                for h in manager.input_handles() {
+                    if let Some(snap) = h.snapshot() {
                         let nat = h.native_format();
                         let mix = h.mixer_format();
-                        Some(InputTelemetryRow {
+                        input_rows.push(InputTelemetryRow {
                             snapshot: snap,
                             backend: Some(h.backend()),
                             native_rate_hz: nat.rate(),
@@ -467,9 +501,9 @@ impl PlatformCaptureSession {
                             mixer_channels: mix.channels(),
                             is_resampled: h.is_resampled(),
                             is_identity_bypass: h.is_identity_bypass(),
-                        })
-                    })
-                    .collect();
+                        });
+                    }
+                }
 
                 if input_rows.is_empty() {
                     let state = if eof {
@@ -486,37 +520,32 @@ impl PlatformCaptureSession {
                     let work_ch = manager
                         .working_format()
                         .map_or_else(|| format.channels(), |w| w.channels());
-                    input_rows = manager
-                        .targets()
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, t)| {
-                            let resolved_backend = plan_targets
-                                .get(idx)
-                                .map(|tp| tp.resolved_backend)
-                                .or_else(|| t.backend())
-                                .or_else(|| Some(manager.selected_backend()));
-                            InputTelemetryRow {
-                                snapshot: InputDiagnosticSnapshot {
-                                    input_index: idx,
-                                    target_id: t.id().clone(),
-                                    participation_state: state,
-                                    queued_packets: usize::from(recently_active),
-                                    dropped_frames: 0,
-                                    clipped_samples: 0,
-                                    nonfinite_samples: 0,
-                                    drift_slips: 0,
-                                },
-                                backend: resolved_backend,
-                                native_rate_hz: work_rate,
-                                native_channels: work_ch,
-                                mixer_rate_hz: work_rate,
-                                mixer_channels: work_ch,
-                                is_resampled: false,
-                                is_identity_bypass: true,
-                            }
-                        })
-                        .collect();
+                    for (idx, t) in manager.targets().iter().enumerate() {
+                        let resolved_backend = plan_targets
+                            .get(idx)
+                            .map(|tp| tp.resolved_backend)
+                            .or_else(|| t.backend())
+                            .or_else(|| Some(manager.selected_backend()));
+                        input_rows.push(InputTelemetryRow {
+                            snapshot: InputDiagnosticSnapshot {
+                                input_index: idx,
+                                target_id: t.id().clone(),
+                                participation_state: state,
+                                queued_packets: usize::from(recently_active),
+                                dropped_frames: 0,
+                                clipped_samples: 0,
+                                nonfinite_samples: 0,
+                                drift_slips: 0,
+                            },
+                            backend: resolved_backend,
+                            native_rate_hz: work_rate,
+                            native_channels: work_ch,
+                            mixer_rate_hz: work_rate,
+                            mixer_channels: work_ch,
+                            is_resampled: false,
+                            is_identity_bypass: true,
+                        });
+                    }
                 }
 
                 let metadata = manager.last_block_metadata().unwrap_or(MixedBlockMetadata {
@@ -527,12 +556,11 @@ impl PlatformCaptureSession {
                     ..Default::default()
                 });
 
-                Ok(ReadChunkOutcome {
+                Ok(ReadChunkMeta {
                     frames: res.frames,
-                    pcm_bytes,
                     format: format.clone(),
                     metadata,
-                    input_rows,
+                    reason: res.reason,
                     eof,
                 })
             }
@@ -542,22 +570,86 @@ impl PlatformCaptureSession {
                 targets_count,
                 phase,
                 sequence,
+                ready,
+                next_emit,
                 stopped,
             } => {
+                pcm_bytes.clear();
+                input_rows.clear();
                 if *stopped {
-                    return Ok(ReadChunkOutcome {
+                    return Ok(ReadChunkMeta {
                         frames: 0,
-                        pcm_bytes: Vec::new(),
                         format: format.clone(),
                         metadata: MixedBlockMetadata::default(),
-                        input_rows: Vec::new(),
+                        reason: PartialReason::Eof,
                         eof: true,
                     });
                 }
+                if cancel.is_cancelled() {
+                    return Ok(ReadChunkMeta {
+                        frames: 0,
+                        format: format.clone(),
+                        metadata: MixedBlockMetadata::default(),
+                        reason: PartialReason::Cancelled,
+                        eof: false,
+                    });
+                }
+
                 let frames = requested_frames.clamp(64, 480);
+                if !timeout.is_zero() {
+                    let quantum = Duration::from_nanos(
+                        ((frames as u128) * 1_000_000_000 / u128::from(format.rate().max(1)))
+                            as u64,
+                    );
+                    let now = Instant::now();
+                    if let Some(due) = *next_emit
+                        && now < due
+                    {
+                        let wait_dur = (due - now).min(timeout);
+                        let wait_ns = wait_dur.as_nanos().min(u128::from(u64::MAX)) as u64;
+                        let outcome = ready.poll_until(now, wait_dur, &cancel, |elapsed| {
+                            if *stopped {
+                                return Some(PartialReason::Eof);
+                            }
+                            if cancel.is_cancelled() {
+                                return Some(PartialReason::Cancelled);
+                            }
+                            if elapsed >= wait_ns {
+                                return Some(PartialReason::Complete);
+                            }
+                            None
+                        });
+                        if outcome == PartialReason::Cancelled {
+                            return Ok(ReadChunkMeta {
+                                frames: 0,
+                                format: format.clone(),
+                                metadata: MixedBlockMetadata::default(),
+                                reason: PartialReason::Cancelled,
+                                eof: false,
+                            });
+                        }
+                        if outcome == PartialReason::Eof || *stopped {
+                            return Ok(ReadChunkMeta {
+                                frames: 0,
+                                format: format.clone(),
+                                metadata: MixedBlockMetadata::default(),
+                                reason: PartialReason::Eof,
+                                eof: true,
+                            });
+                        }
+                    }
+                    let base = next_emit.unwrap_or_else(Instant::now);
+                    let now_after = Instant::now();
+                    *next_emit = Some(if base + quantum <= now_after {
+                        now_after + quantum
+                    } else {
+                        base + quantum
+                    });
+                }
+
                 let rate = format.rate() as f32;
                 let channels = usize::from(format.channels());
-                let mut pcm_bytes = Vec::with_capacity(frames * format.bytes_per_frame());
+                pcm_bytes.reserve(frames * format.bytes_per_frame());
                 for _ in 0..frames {
                     let s1 = (*phase * std::f32::consts::TAU * 440.0).sin() * 0.35;
                     let s2 = (*phase * std::f32::consts::TAU * 1320.0).sin() * 0.20;
@@ -587,7 +679,7 @@ impl PlatformCaptureSession {
                 }
                 *sequence = sequence.saturating_add(1);
                 let has_mix = *targets_count > 1;
-                let mut rows = Vec::with_capacity(*targets_count);
+                let fallback_synth_id: Arc<str> = Arc::from("synth:0");
                 for idx in 0..*targets_count {
                     let tgt = targets.get(idx);
                     let is_mic = tgt.is_some_and(|t| {
@@ -599,8 +691,8 @@ impl PlatformCaptureSession {
                         (48_000u32, 2u16, false, true)
                     };
                     let target_id =
-                        tgt.map_or_else(|| Arc::from(format!("synth:{idx}")), |t| t.id().clone());
-                    rows.push(InputTelemetryRow {
+                        tgt.map_or_else(|| fallback_synth_id.clone(), |t| t.id().clone());
+                    input_rows.push(InputTelemetryRow {
                         snapshot: InputDiagnosticSnapshot {
                             input_index: idx,
                             target_id,
@@ -625,9 +717,8 @@ impl PlatformCaptureSession {
                 }) && targets.iter().any(|t| {
                     !matches!(t.kind(), TargetKind::DefaultInput | TargetKind::InputDevice)
                 });
-                Ok(ReadChunkOutcome {
+                Ok(ReadChunkMeta {
                     frames,
-                    pcm_bytes,
                     format: format.clone(),
                     metadata: MixedBlockMetadata {
                         membership_version: *sequence,
@@ -636,11 +727,35 @@ impl PlatformCaptureSession {
                         skew_uncertainty_ns: (!cross_clock).then_some(100_000),
                         ..Default::default()
                     },
-                    input_rows: rows,
+                    reason: PartialReason::Complete,
                     eof: false,
                 })
             }
         }
+    }
+
+    pub fn read_next(
+        &mut self,
+        requested_frames: usize,
+        timeout: Duration,
+    ) -> Result<ReadChunkOutcome, String> {
+        let mut pcm_bytes = Vec::new();
+        let mut input_rows = Vec::new();
+        let meta = self.read_next_into(
+            requested_frames,
+            timeout,
+            Cancellation::default(),
+            &mut pcm_bytes,
+            &mut input_rows,
+        )?;
+        Ok(ReadChunkOutcome {
+            frames: meta.frames,
+            pcm_bytes,
+            format: meta.format,
+            metadata: meta.metadata,
+            input_rows,
+            eof: meta.eof,
+        })
     }
 
     pub fn stop_and_cleanup(&mut self, mode: Stop) {
@@ -649,8 +764,9 @@ impl PlatformCaptureSession {
                 manager.stop(mode);
                 let _ = manager.wait_cleanup(Duration::from_secs(2));
             }
-            Self::Synthetic { stopped, .. } => {
+            Self::Synthetic { stopped, ready, .. } => {
                 *stopped = true;
+                ready.notify();
             }
         }
     }

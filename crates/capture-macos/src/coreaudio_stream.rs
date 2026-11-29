@@ -7,13 +7,13 @@ use crate::core::{
     ordering::{self, ControlHandle, Failure, Overflow, Producer, Stop},
     reads::{Cancellation, ReadError, ReadResult, ReadStream},
     schema::{
-        ByteOrder, CaptureTarget, Channel, Format, Header, Layout, Loss, ProcessIdentity,
-        ProcessScope, Provenance, SampleType, Stamp, TargetKind,
+        ByteOrder, CaptureTarget, Channel, Format, Header, Layout, Loss, OnRootExit,
+        ProcessIdentity, ProcessScope, Provenance, SampleType, Stamp, TargetKind,
     },
     storage::Pool,
     stream_runtime::{
-        EndReason, ReadySignal, StreamReadContext, endpoint_clock_domain, poll_read_stream,
-        poll_read_stream_into, signal_stream_stop,
+        EndReason, ReadySignal, StreamReadContext, WorkerLifecycle, endpoint_clock_domain,
+        poll_read_stream, poll_read_stream_into, signal_stream_stop,
     },
     traits::{AudioStreamBackend, CapabilityError, TimingRequirement, TopologyControllerBackend},
 };
@@ -330,6 +330,63 @@ pub fn reconcile_target_audio_objects(
     Ok(unique_objs.into_iter().collect())
 }
 
+fn reconcile_runtime_target_audio_objects(
+    targets: &[CaptureTarget],
+    topology: &mut NativeTreeMixTopology,
+) -> Result<(Vec<u32>, bool), CapabilityError> {
+    let (proc_table, live_objs) = collect_live_coreaudio_process_objects()?;
+    let mut unique_objs = BTreeSet::new();
+    let mut has_target = false;
+    let mut all_stop_roots_exited = true;
+
+    for (target_idx, target) in targets.iter().enumerate() {
+        if !matches!(target.kind(), TargetKind::Process | TargetKind::Application) {
+            all_stop_roots_exited = false;
+            continue;
+        }
+        has_target = true;
+        let Some(root_id) = target.process_identity() else {
+            all_stop_roots_exited = false;
+            continue;
+        };
+        let root_alive = pid_belongs_to_target(&proc_table, root_id, true, root_id.pid) == Ok(true);
+        if root_alive || target.on_root_exit() != OnRootExit::Stop {
+            all_stop_roots_exited = false;
+        }
+        if !root_alive {
+            continue;
+        }
+        let exact_only = target.scope() == ProcessScope::Exact;
+        for obj in &live_objs {
+            if pid_belongs_to_target(&proc_table, root_id, exact_only, obj.pid) == Ok(true) {
+                let key = format!("ca-obj-{}", obj.object_id);
+                let _ = topology.attach_source(target_idx, key);
+                unique_objs.insert(obj.object_id);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(direct_obj) = crate::native_bridge::translate_pid_to_process_object(root_id.pid)
+            && proc_table.contains_key(&root_id.pid)
+        {
+            let key = format!("ca-obj-{direct_obj}");
+            let _ = topology.attach_source(target_idx, key);
+            unique_objs.insert(direct_obj);
+        }
+    }
+
+    let _ = topology.prune_missing_sources(|src_key| {
+        src_key
+            .strip_prefix("ca-obj-")
+            .and_then(|s| s.parse::<u32>().ok())
+            .is_some_and(|id| unique_objs.contains(&id))
+    });
+
+    Ok((
+        unique_objs.into_iter().collect(),
+        has_target && all_stop_roots_exited && topology.active_link_count() == 0,
+    ))
+}
+
 pub struct CoreAudioTapStream {
     format: Arc<Format>,
     trace: Option<Arc<Trace>>,
@@ -343,17 +400,47 @@ pub struct CoreAudioTapStream {
     root_identity: Arc<Mutex<Option<ProcessIdentity>>>,
     #[cfg(target_os = "macos")]
     tap_handle: Arc<Mutex<Option<crate::native_bridge::NativeCoreAudioTapHandle>>>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(target_os = "macos")]
+    exit_monitor: Option<Arc<crate::native_bridge::NativeProcExitMonitor>>,
+    lifecycle: WorkerLifecycle,
     _reservation: StorageReservation,
 }
 
 impl CoreAudioTapStream {
+    #[inline]
+    pub(crate) fn ready_signal(&self) -> &Arc<ReadySignal> {
+        &self.ready
+    }
+
     pub(crate) fn arm(&self) {
         self.armed.store(true, SeqCst);
     }
 
+    pub(crate) fn target_exit_drain_callback(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let ended = self.ended.clone();
+        let lifecycle = self.lifecycle.clone();
+        let control = self.control.clone();
+        let stop = self.stop.clone();
+        let ready = self.ready.clone();
+        #[cfg(target_os = "macos")]
+        let exit_mon = self.exit_monitor.clone();
+        Arc::new(move || {
+            let _ = ended.compare_exchange(0, 2, SeqCst, SeqCst);
+            signal_stream_stop(&control, &stop, &ready, Stop::Drain);
+            #[cfg(target_os = "macos")]
+            if let Some(ref mon) = exit_mon {
+                mon.wake();
+            }
+            lifecycle.request_stop();
+        })
+    }
+
     pub(crate) fn set_root_identity(&self, root: Option<ProcessIdentity>) {
         *self.root_identity.lock().unwrap_or_else(|e| e.into_inner()) = root;
+        #[cfg(target_os = "macos")]
+        if let Some(ref mon) = self.exit_monitor {
+            mon.update_pid(root.map_or(0, |r| r.pid));
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -411,18 +498,20 @@ impl CoreAudioTapStream {
     }
 
     #[cfg(any(test, feature = "native-tests"))]
-    pub fn from_synthetic_packets(
+    pub fn from_synthetic_packets_ext(
         format: Arc<Format>,
         clock_domain: u64,
         packets: Vec<(Vec<u8>, usize, u64)>,
+        close_on_exhaust: bool,
         budget: &StorageBudget,
     ) -> Result<Self, CapabilityError> {
         let stride = format.bytes_per_frame();
+        let slot_count = (packets.len() + 8).clamp(POOL_SLOTS, 256);
         let limits = StorageLimits::new(
-            POOL_SLOTS,
+            slot_count,
             MAX_FRAMES_PER_SLOT,
             stride,
-            POOL_SLOTS * MAX_FRAMES_PER_SLOT * stride,
+            slot_count * MAX_FRAMES_PER_SLOT * stride,
         )
         .map_err(|_| CapabilityError::CapacityExceeded)?;
         let reservation = budget
@@ -432,52 +521,98 @@ impl CoreAudioTapStream {
         let pool = Pool::new_reserved(limits, MAX_FRAMES_PER_SLOT, format.clone(), reservation)
             .map_err(|_| CapabilityError::CapacityExceeded)?;
         let (mut producer, reader) =
-            ordering::channel(pool, QUEUE_SLOTS).map_err(|_| CapabilityError::CapacityExceeded)?;
+            ordering::channel(pool, slot_count).map_err(|_| CapabilityError::CapacityExceeded)?;
         let control = reader.control_handle();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
+        let (spawner, exit_guard) = WorkerLifecycle::prepare(stop.clone());
         let ready = Arc::new(ReadySignal::new());
         let ready_bg = ready.clone();
         let ended = Arc::new(AtomicU32::new(0));
         let ended_bg = ended.clone();
-        let worker = thread::spawn(move || {
-            let mut sequence = 0u64;
-            let mut segment = 1u64;
-            let mut cursor = 0u64;
-            for (bytes, frames, ts_ns) in packets {
-                if stop_bg.load(SeqCst) || producer.control_handle().stopping() {
-                    break;
-                }
-                while !stop_bg.load(SeqCst) && !producer.control_handle().stopping() {
-                    let snap = producer.control_handle().snapshot();
-                    if snap.queued < QUEUE_SLOTS as u64 {
+
+        let mut sequence = 0u64;
+        let mut segment = 1u64;
+        let mut cursor = 0u64;
+        let mut pkt_iter = packets.into_iter();
+        let mut preloaded_any = false;
+        while producer.control_handle().snapshot().queued < slot_count as u64 {
+            let Some((bytes, frames, ts_ns)) = pkt_iter.next() else {
+                break;
+            };
+            publish_macos_packet(
+                &mut producer,
+                &bytes,
+                false,
+                false,
+                frames,
+                (ts_ns > 0).then_some(ts_ns),
+                clock_domain,
+                &mut sequence,
+                &mut segment,
+                &mut cursor,
+                Overflow::DropOldest,
+                None,
+            );
+            preloaded_any = true;
+        }
+        if preloaded_any {
+            ready.notify();
+        }
+
+        let has_remaining = pkt_iter.len() > 0;
+        if !has_remaining && close_on_exhaust {
+            ended.store(1, SeqCst);
+            producer.close();
+            ready.notify();
+        }
+        let lifecycle = if !has_remaining && close_on_exhaust {
+            drop(exit_guard);
+            spawner.bind_completed()
+        } else {
+            let worker = thread::spawn(move || {
+                let _exit_guard = exit_guard;
+                for (bytes, frames, ts_ns) in pkt_iter {
+                    if stop_bg.load(SeqCst) || producer.control_handle().stopping() {
                         break;
                     }
-                    thread::sleep(Duration::from_millis(1));
+                    while !stop_bg.load(SeqCst) && !producer.control_handle().stopping() {
+                        let snap = producer.control_handle().snapshot();
+                        if snap.queued < slot_count as u64 {
+                            break;
+                        }
+                        thread::yield_now();
+                    }
+                    if stop_bg.load(SeqCst) || producer.control_handle().stopping() {
+                        break;
+                    }
+                    publish_macos_packet(
+                        &mut producer,
+                        &bytes,
+                        false,
+                        false,
+                        frames,
+                        (ts_ns > 0).then_some(ts_ns),
+                        clock_domain,
+                        &mut sequence,
+                        &mut segment,
+                        &mut cursor,
+                        Overflow::DropOldest,
+                        None,
+                    );
+                    ready_bg.notify();
                 }
-                if stop_bg.load(SeqCst) || producer.control_handle().stopping() {
-                    break;
+                if !close_on_exhaust {
+                    while !stop_bg.load(SeqCst) && !producer.control_handle().stopping() {
+                        thread::park();
+                    }
                 }
-                publish_macos_packet(
-                    &mut producer,
-                    &bytes,
-                    false,
-                    false,
-                    frames,
-                    (ts_ns > 0).then_some(ts_ns),
-                    clock_domain,
-                    &mut sequence,
-                    &mut segment,
-                    &mut cursor,
-                    Overflow::DropOldest,
-                    None,
-                );
+                let _ = ended_bg.compare_exchange(0, 1, SeqCst, SeqCst);
+                producer.close();
                 ready_bg.notify();
-            }
-            let _ = ended_bg.compare_exchange(0, 1, SeqCst, SeqCst);
-            producer.close();
-            ready_bg.notify();
-        });
+            });
+            spawner.bind(worker)
+        };
 
         Ok(Self {
             format,
@@ -492,9 +627,21 @@ impl CoreAudioTapStream {
             root_identity: Arc::new(Mutex::new(None)),
             #[cfg(target_os = "macos")]
             tap_handle: Arc::new(Mutex::new(None)),
-            worker: Mutex::new(Some(worker)),
+            #[cfg(target_os = "macos")]
+            exit_monitor: None,
+            lifecycle,
             _reservation: retained_reservation,
         })
+    }
+
+    #[cfg(any(test, feature = "native-tests"))]
+    pub fn from_synthetic_packets(
+        format: Arc<Format>,
+        clock_domain: u64,
+        packets: Vec<(Vec<u8>, usize, u64)>,
+        budget: &StorageBudget,
+    ) -> Result<Self, CapabilityError> {
+        Self::from_synthetic_packets_ext(format, clock_domain, packets, true, budget)
     }
 }
 
@@ -555,25 +702,29 @@ impl AudioStreamBackend for CoreAudioTapStream {
     fn stop(&self, mode: Stop) {
         let _ = self.ended.compare_exchange(0, 1, SeqCst, SeqCst);
         signal_stream_stop(&self.control, &self.stop, &self.ready, mode);
+        #[cfg(target_os = "macos")]
+        if let Some(ref mon) = self.exit_monitor {
+            mon.wake();
+        }
+        self.lifecycle.request_stop();
     }
 
     fn resources_done(&self) -> bool {
-        let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_some_and(JoinHandle::is_finished)
-            && guard.take().unwrap().join().is_err()
-        {
+        let done = self.lifecycle.is_complete();
+        if self.lifecycle.panicked() {
             self.control.fail(Failure::Backend);
         }
-        guard.is_none() && self.control.resources_done()
+        done && self.control.resources_done()
     }
 
     fn wait_cleanup(&self, timeout: Duration) -> bool {
         self.stop.store(true, SeqCst);
         self.ready.notify();
-        let started = Instant::now();
-        while !self.resources_done() && started.elapsed() < timeout {
-            thread::sleep(Duration::from_millis(1));
+        #[cfg(target_os = "macos")]
+        if let Some(ref mon) = self.exit_monitor {
+            mon.wake();
         }
+        let _ = self.lifecycle.wait(timeout);
         self.resources_done()
     }
 }
@@ -597,11 +748,16 @@ pub struct CoreAudioInputStream {
     stop: Arc<AtomicBool>,
     ready: Arc<ReadySignal>,
     ended: Arc<AtomicU32>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    lifecycle: WorkerLifecycle,
     _reservation: StorageReservation,
 }
 
 impl CoreAudioInputStream {
+    #[inline]
+    pub(crate) fn ready_signal(&self) -> &Arc<ReadySignal> {
+        &self.ready
+    }
+
     pub(crate) fn arm(&self) {
         self.armed.store(true, SeqCst);
     }
@@ -713,25 +869,21 @@ impl AudioStreamBackend for CoreAudioInputStream {
     fn stop(&self, mode: Stop) {
         let _ = self.ended.compare_exchange(0, 1, SeqCst, SeqCst);
         signal_stream_stop(&self.control, &self.stop, &self.ready, mode);
+        self.lifecycle.request_stop();
     }
 
     fn resources_done(&self) -> bool {
-        let mut guard = self.worker.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.as_ref().is_some_and(JoinHandle::is_finished)
-            && guard.take().unwrap().join().is_err()
-        {
+        let done = self.lifecycle.is_complete();
+        if self.lifecycle.panicked() {
             self.control.fail(Failure::Backend);
         }
-        guard.is_none() && self.control.resources_done()
+        done && self.control.resources_done()
     }
 
     fn wait_cleanup(&self, timeout: Duration) -> bool {
         self.stop.store(true, SeqCst);
         self.ready.notify();
-        let started = Instant::now();
-        while !self.resources_done() && started.elapsed() < timeout {
-            thread::sleep(Duration::from_millis(1));
-        }
+        let _ = self.lifecycle.wait(timeout);
         self.resources_done()
     }
 }
@@ -1005,10 +1157,14 @@ mod imp {
 
         let armed = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
+        let (spawner, exit_guard) = WorkerLifecycle::prepare(stop.clone());
         let ready = Arc::new(ReadySignal::new());
         let ended = Arc::new(AtomicU32::new(0));
         let is_process_tap =
             is_process_tap || root_identity.is_some() || !process_objects.is_empty();
+        let exit_monitor =
+            crate::native_bridge::NativeProcExitMonitor::open(root_identity.map_or(0, |r| r.pid))
+                .map(Arc::new);
         let shared_root = Arc::new(Mutex::new(root_identity));
         let tap_slot: Arc<Mutex<Option<NativeCoreAudioTapHandle>>> = Arc::new(Mutex::new(None));
 
@@ -1018,9 +1174,11 @@ mod imp {
         let ended_worker = ended.clone();
         let root_worker = shared_root.clone();
         let tap_slot_worker = tap_slot.clone();
+        let exit_mon_worker = exit_monitor.clone();
         let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), CapabilityError>>(1);
 
         let worker = thread::spawn(move || {
+            let _exit_guard = exit_guard;
             let cb_ctx = Box::new(CallbackCtx {
                 armed: armed_worker,
                 clock_domain: 1,
@@ -1072,7 +1230,17 @@ mod imp {
                         }
                     }
                 }
-                thread::sleep(Duration::from_millis(10));
+                if stop_worker.load(SeqCst) {
+                    break;
+                }
+                if let Some(ref mon) = exit_mon_worker {
+                    if mon.wait_exit_or_wake() && !stop_worker.load(SeqCst) {
+                        let _ = ended_worker.compare_exchange(0, 2, SeqCst, SeqCst);
+                        break;
+                    }
+                } else {
+                    thread::park();
+                }
             }
 
             if let Some(mut h) = tap_slot_worker
@@ -1091,6 +1259,7 @@ mod imp {
             ready_worker.notify();
         });
 
+        let lifecycle = spawner.bind(worker);
         match init_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(())) => {
                 let control = reader.control_handle();
@@ -1106,18 +1275,23 @@ mod imp {
                     ended,
                     root_identity: shared_root,
                     tap_handle: tap_slot,
-                    worker: Mutex::new(Some(worker)),
+                    exit_monitor,
+                    lifecycle,
                     _reservation: retained_reservation,
                 })
             }
             Ok(Err(err)) => {
-                stop.store(true, SeqCst);
-                let _ = worker.join();
+                if let Some(ref mon) = exit_monitor {
+                    mon.wake();
+                }
+                let _ = lifecycle.wait(Duration::from_secs(5));
                 Err(err)
             }
             Err(_) => {
-                stop.store(true, SeqCst);
-                let _ = worker.join();
+                if let Some(ref mon) = exit_monitor {
+                    mon.wake();
+                }
+                let _ = lifecycle.wait(Duration::from_millis(500));
                 Err(CapabilityError::ServerUnavailable)
             }
         }
@@ -1137,6 +1311,7 @@ mod imp {
         }
         let armed = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
+        let (spawner, exit_guard) = WorkerLifecycle::prepare(stop.clone());
         let ready = Arc::new(ReadySignal::new());
         let ended = Arc::new(AtomicU32::new(0));
         let armed_worker = armed.clone();
@@ -1157,6 +1332,7 @@ mod imp {
             std::sync::mpsc::sync_channel::<Result<InitPayload, CapabilityError>>(1);
 
         let worker = thread::spawn(move || {
+            let _exit_guard = exit_guard;
             let cb_ctx = Box::new(InputCallbackCtx {
                 armed: armed_worker,
                 slot: Mutex::new(None),
@@ -1281,7 +1457,7 @@ mod imp {
             )));
 
             while !stop_worker.load(SeqCst) && !control_for_worker.stopping() {
-                thread::sleep(Duration::from_millis(10));
+                thread::park();
             }
 
             handle.close();
@@ -1292,6 +1468,7 @@ mod imp {
             ready_worker.notify();
         });
 
+        let lifecycle = spawner.bind(worker);
         match init_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok((format, device_uid, clock_domain, trace, reader, retained_reservation))) => {
                 let control = reader.control_handle();
@@ -1307,18 +1484,16 @@ mod imp {
                     stop,
                     ready,
                     ended,
-                    worker: Mutex::new(Some(worker)),
+                    lifecycle,
                     _reservation: retained_reservation,
                 })
             }
             Ok(Err(err)) => {
-                stop.store(true, SeqCst);
-                let _ = worker.join();
+                let _ = lifecycle.wait(Duration::from_secs(5));
                 Err(err)
             }
             Err(_) => {
-                stop.store(true, SeqCst);
-                let _ = worker.join();
+                let _ = lifecycle.wait(Duration::from_millis(500));
                 Err(CapabilityError::ServerUnavailable)
             }
         }
@@ -1425,8 +1600,7 @@ pub fn start_coreaudio_topology_controller(
     {
         let _ = stream.update_tap_process_objects(&initial_objs);
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = stream;
+    let mut exit_cb = Some(stream.target_exit_drain_callback());
 
     let active_objects_count = Arc::new(AtomicU64::new(topo.active_link_count() as u64));
     let update_count = Arc::new(AtomicU64::new(1));
@@ -1472,26 +1646,34 @@ pub fn start_coreaudio_topology_controller(
         };
 
         let mut last_objs = initial_objs;
-        let mut last_reconcile = Instant::now();
         while !stop_worker.load(SeqCst) {
             if !dirty_worker.load(SeqCst) {
-                thread::park_timeout(Duration::from_millis(50));
+                #[cfg(target_os = "macos")]
+                let has_listener = _listener_guard.0.is_some();
+                #[cfg(not(target_os = "macos"))]
+                let has_listener = false;
+                if last_objs.is_empty() && exit_cb.is_some() {
+                    thread::park_timeout(Duration::from_millis(50));
+                } else if has_listener {
+                    thread::park();
+                } else {
+                    thread::park_timeout(Duration::from_millis(500));
+                }
             }
             if stop_worker.load(SeqCst) {
                 break;
             }
-            let is_dirty = dirty_worker.swap(false, SeqCst);
-            if !is_dirty && last_reconcile.elapsed() < Duration::from_millis(250) {
-                continue;
-            }
-            last_reconcile = Instant::now();
+            let _ = dirty_worker.swap(false, SeqCst);
             let current_targets = targets_worker
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let mut guard = topo_worker.lock().unwrap_or_else(|e| e.into_inner());
-            if let Ok(objs) = reconcile_target_audio_objects(&current_targets, &mut guard) {
+            if let Ok((objs, all_stop_exited)) =
+                reconcile_runtime_target_audio_objects(&current_targets, &mut guard)
+            {
                 active_worker.store(guard.active_link_count() as u64, SeqCst);
+                drop(guard);
                 if objs != last_objs {
                     #[cfg(target_os = "macos")]
                     if let Some(ref h) =
@@ -1503,6 +1685,12 @@ pub fn start_coreaudio_topology_controller(
                     #[cfg(not(target_os = "macos"))]
                     update_worker.fetch_add(1, SeqCst);
                     last_objs = objs;
+                }
+                if all_stop_exited {
+                    if let Some(cb) = exit_cb.take() {
+                        cb();
+                    }
+                    break;
                 }
             }
         }

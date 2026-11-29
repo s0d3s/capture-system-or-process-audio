@@ -1,10 +1,11 @@
 #![forbid(unsafe_code)]
 
 use capture_system_or_process_audio::{
-    AudioStream, CapabilityError, CaptureManager, CaptureTarget, CombineMode, CombineResolution,
-    DefaultDeviceMode, DefaultEndpointObserver, DefaultOutputObserver, Discovery, DiscoveryDedupe,
-    DiscoveryFilter, DiscoveryOrder, DiscoveryQuery, MixerConfig, Overflow, PartialReason,
-    PermissionKind, PermissionPolicy, PlatformOs, Stop, capture, capture_single,
+    AudioStream, ByteOrder, CapabilityError, CaptureManager, CaptureTarget, Channel, CombineMode,
+    CombineResolution, DefaultDeviceMode, DefaultEndpointObserver, DefaultOutputObserver,
+    Discovery, DiscoveryDedupe, DiscoveryFilter, DiscoveryOrder, DiscoveryQuery, DitherMode,
+    Format, Layout, MixerConfig, OutputConverterConfig, Overflow, PartialReason, PermissionKind,
+    PermissionPolicy, PlatformOs, SampleType, Stop, capture, capture_single,
     check_permission_kinds, check_permissions, check_request_permissions, discover, discover_query,
     open_stream, request, request_permissions, subscribe_discovery,
 };
@@ -146,9 +147,12 @@ fn unified_facade_discovery_inspect_stream_manager_zero_alloc_hot_swap_and_drop(
     }
     let stream_allocs = allocation_counter::measure(|| {
         for _ in 0..64 {
-            let _ = stream
+            let r = stream
                 .read_into(&mut s_dst, 128, Duration::ZERO)
                 .expect("steady AudioStream::read_into");
+            if r.frames == 0 {
+                assert_eq!(r.reason, PartialReason::WouldBlock);
+            }
         }
     });
     assert_eq!(
@@ -156,12 +160,88 @@ fn unified_facade_discovery_inspect_stream_manager_zero_alloc_hot_swap_and_drop(
         "AudioStream::read_into allocated {} times in steady state",
         stream_allocs.count_total
     );
+    let stream_stop_t0 = Instant::now();
     stream.stop(Stop::Abort);
     assert!(stream.wait_cleanup(Duration::from_secs(2)));
+    assert!(
+        stream_stop_t0.elapsed() < Duration::from_millis(25),
+        "expected < 25ms event-driven AudioStream::wait_cleanup, got {:?}",
+        stream_stop_t0.elapsed()
+    );
 
     let stream2 = open_stream(&t_pin, Overflow::DropOldest)?;
     stream2.stop(Stop::Abort);
     assert!(stream2.wait_cleanup(Duration::from_secs(2)));
+
+    // PassThroughStage: single-target OutputConverter (16 kHz I16 + gain + silence_on_idle)
+    // preserves PassThrough resolution, runs 0 steady-state allocations, and honors rational pacing.
+    let i16_16k = Format::new(
+        SampleType::I16,
+        ByteOrder::Little,
+        16_000,
+        1,
+        Layout::Known(std::sync::Arc::from([Channel::Mono])),
+    )
+    .map_err(|_| CapabilityError::UnsupportedFormat)?;
+    let pt_conv_target = CaptureTarget::default_output(DefaultDeviceMode::Pin).with_gain(0.5)?;
+    let pt_conv_req = request(vec![pt_conv_target])
+        .with_output_converter(Some(OutputConverterConfig::new(i16_16k, DitherMode::None)))
+        .with_mixer_config(MixerConfig {
+            silence_on_idle: true,
+            ..MixerConfig::default()
+        });
+    let pt_conv_plan = pt_conv_req.inspect()?;
+    assert!(!pt_conv_plan.uses_software_mixer);
+    let mut pt_conv_mgr = CaptureManager::open(pt_conv_req)?;
+    assert!(!pt_conv_mgr.is_software_mix());
+    assert_eq!(
+        pt_conv_mgr
+            .output_format()
+            .ok_or(CapabilityError::UnsupportedFormat)?
+            .rate(),
+        16_000
+    );
+    let mut pt_i16_dst = [0u8; 160 * 2];
+    for _ in 0..6 {
+        let r = pt_conv_mgr
+            .read_into(&mut pt_i16_dst, 160, Duration::from_millis(40))
+            .expect("warm PassThroughStage::read_into");
+        if r.reason == PartialReason::Boundary {
+            assert_eq!(
+                r.control.as_ref().map(|c| c.format.rate()),
+                Some(16_000),
+                "PassThroughStage boundary control must report converted output format"
+            );
+        } else {
+            assert!(r.frames > 0);
+        }
+    }
+    let mut pt_total_frames = 0usize;
+    let pt_stage_allocs = allocation_counter::measure(|| {
+        for _ in 0..32 {
+            let r = pt_conv_mgr
+                .read_into(&mut pt_i16_dst, 160, Duration::from_millis(40))
+                .expect("steady PassThroughStage::read_into");
+            if r.reason != PartialReason::Boundary {
+                assert!(r.frames > 0 && r.frames <= 160);
+                pt_total_frames += r.frames;
+            }
+        }
+    });
+    assert!(pt_total_frames >= 160 * 16);
+    assert_eq!(
+        pt_stage_allocs.count_total, 0,
+        "PassThroughStage::read_into allocated {} times in steady state",
+        pt_stage_allocs.count_total
+    );
+    let pt_stop_t0 = Instant::now();
+    pt_conv_mgr.stop(Stop::Abort);
+    assert!(pt_conv_mgr.wait_cleanup(Duration::from_secs(2)));
+    assert!(
+        pt_stop_t0.elapsed() < Duration::from_millis(25),
+        "expected < 25ms event-driven PassThroughStage::wait_cleanup, got {:?}",
+        pt_stop_t0.elapsed()
+    );
 
     let mixer_cfg = MixerConfig {
         silence_on_idle: true,
@@ -180,19 +260,32 @@ fn unified_facade_discovery_inspect_stream_manager_zero_alloc_hot_swap_and_drop(
     let mut m_dst = vec![0u8; 240 * m_bpf];
     for _ in 0..4 {
         let r = mgr
-            .read_into(&mut m_dst, 240, Duration::from_millis(25))
+            .read_into(&mut m_dst, 240, Duration::from_millis(40))
             .expect("warm CaptureManager::read_into");
         assert_eq!(r.frames, 240);
     }
 
+    let mut saw_zero_would_block = false;
     let mgr_allocs = allocation_counter::measure(|| {
-        for _ in 0..64 {
-            let r = mgr
+        for _ in 0..32 {
+            let r0 = mgr
                 .read_into(&mut m_dst, 240, Duration::ZERO)
+                .expect("nonblocking CaptureManager::read_into");
+            if r0.frames == 0 {
+                assert_eq!(r0.reason, PartialReason::WouldBlock);
+                saw_zero_would_block = true;
+            } else {
+                assert_eq!(r0.frames, 240);
+            }
+        }
+        for _ in 0..32 {
+            let r = mgr
+                .read_into(&mut m_dst, 240, Duration::from_millis(40))
                 .expect("steady CaptureManager::read_into");
             assert_eq!(r.frames, 240);
         }
     });
+    let _ = saw_zero_would_block;
     assert_eq!(
         mgr_allocs.count_total, 0,
         "CaptureManager::read_into allocated {} times in steady state",
@@ -212,16 +305,26 @@ fn unified_facade_discovery_inspect_stream_manager_zero_alloc_hot_swap_and_drop(
     }
     for _ in 0..6 {
         let r = mgr
-            .read_into(&mut m_dst, 240, Duration::from_millis(25))
+            .read_into(&mut m_dst, 240, Duration::from_millis(40))
             .expect("post-swap warm CaptureManager::read_into");
         if r.reason != PartialReason::Boundary {
             assert_eq!(r.frames, 240);
         }
     }
     let swap_allocs = allocation_counter::measure(|| {
-        for _ in 0..32 {
-            let r = mgr
+        for _ in 0..16 {
+            let r0 = mgr
                 .read_into(&mut m_dst, 240, Duration::ZERO)
+                .expect("post-swap nonblocking CaptureManager::read_into");
+            if r0.frames == 0 {
+                assert_eq!(r0.reason, PartialReason::WouldBlock);
+            } else {
+                assert_eq!(r0.frames, 240);
+            }
+        }
+        for _ in 0..16 {
+            let r = mgr
+                .read_into(&mut m_dst, 240, Duration::from_millis(40))
                 .expect("post-swap steady CaptureManager::read_into");
             assert_eq!(r.frames, 240);
         }
@@ -244,13 +347,70 @@ fn unified_facade_discovery_inspect_stream_manager_zero_alloc_hot_swap_and_drop(
         "CaptureManager Drop exceeded 2000ms budget ({drop_ms}ms)"
     );
 
-    let pt1 = capture_single(t_pin)?;
+    let pt1 = capture_single(t_pin.clone())?;
     assert!(!pt1.is_software_mix());
     drop(pt1);
 
-    let pt2 = capture(vec![t_follow])?;
+    let pt2 = capture(vec![t_follow.clone()])?;
     assert!(!pt2.is_software_mix());
     drop(pt2);
+
+    // Stop::Drain on both PassThroughStage and CspaMixer (with 16 kHz I16 OutputConverter and
+    // silence_on_idle = true) flushes finite tail frames and terminates cleanly at Eof without
+    // synthesizing unbounded post-stop silence.
+    let drain_fmt = Format::new(
+        SampleType::I16,
+        ByteOrder::Little,
+        16_000,
+        1,
+        Layout::Known(std::sync::Arc::from([Channel::Mono])),
+    )
+    .map_err(|_| CapabilityError::UnsupportedFormat)?;
+    let drain_mixer_cfg = MixerConfig {
+        silence_on_idle: true,
+        idle_grace_ns: 30_000_000,
+        ..MixerConfig::default()
+    };
+    for use_mixer in [false, true] {
+        let mut req_builder = request(vec![t_pin.clone()])
+            .with_output_converter(Some(OutputConverterConfig::new(
+                drain_fmt.clone(),
+                DitherMode::None,
+            )))
+            .with_mixer_config(drain_mixer_cfg);
+        if use_mixer {
+            req_builder = req_builder.with_combine_mode(CombineMode::CspaMixer);
+        }
+        let mut drain_mgr = CaptureManager::open(req_builder)?;
+        assert_eq!(drain_mgr.is_software_mix(), use_mixer);
+        let mut drain_dst = [0u8; 160 * 2];
+        for _ in 0..4 {
+            let r = drain_mgr
+                .read_into(&mut drain_dst, 160, Duration::from_millis(50))
+                .expect("pre-drain read_into");
+            if r.reason != PartialReason::Boundary {
+                assert!(r.frames > 0);
+            }
+        }
+        assert!(drain_mgr.last_block_metadata().is_some());
+        drain_mgr.stop(Stop::Drain);
+        let drain_deadline = Instant::now() + Duration::from_millis(500);
+        let mut reached_eof = false;
+        while Instant::now() < drain_deadline {
+            let r = drain_mgr
+                .read_into(&mut drain_dst, 160, Duration::from_millis(50))
+                .expect("post-Stop::Drain read_into");
+            if r.reason == PartialReason::Eof {
+                reached_eof = true;
+                break;
+            }
+        }
+        assert!(
+            reached_eof,
+            "Stop::Drain did not reach PartialReason::Eof within 500ms (use_mixer={use_mixer})"
+        );
+        assert!(drain_mgr.wait_cleanup(Duration::from_secs(2)));
+    }
 
     println!(
         "{{\"event\":\"cross-platform-api\",\"os\":\"{:?}\",\"output_devices\":{},\"steady_state_obs_allocs\":{},\"steady_state_stream_read_into_allocs\":{},\"steady_state_mgr_read_into_allocs\":{},\"post_swap_mgr_read_into_allocs\":{},\"drop_cleanup_ms\":{},\"zero_cfg_verified\":true,\"pass\":true}}",

@@ -323,6 +323,7 @@ mod tests {
                 (ClickAction::CycleSampleFormat, "[F32]"),
                 (ClickAction::CycleDither, "[Dither:None]"),
                 (ClickAction::ToggleSilenceOnIdle, "[Idle:Silence]"),
+                (ClickAction::CycleIdleGrace, "[Grc:30ms]"),
                 (ClickAction::CycleOverflowPolicy, "[DropOldest]"),
             ];
             let buffer = terminal.backend().buffer();
@@ -1217,5 +1218,55 @@ mod tests {
                 "Linux restricted state must explain Flatpak/socket remediation without fake Settings buttons:\n{linux_screen}"
             );
         }
+    }
+
+    #[test]
+    fn idle_grace_chip_cycles_mixer_config_and_renders_synth_silence_badge() {
+        let mut app = App::new();
+        app.synthetic_mode = true;
+        assert_eq!(app.idle_grace_ms, 30);
+        assert_eq!(
+            app.build_capture_request()
+                .expect("default request")
+                .mixer_config()
+                .idle_grace_ns,
+            30_000_000
+        );
+
+        app.silence_on_idle = false;
+        for expected_ms in [60u64, 120, 15, 30] {
+            app.handle_click_action(ClickAction::CycleIdleGrace);
+            assert!(app.silence_on_idle);
+            assert_eq!(app.idle_grace_ms, expected_ms);
+            assert_eq!(
+                app.build_capture_request()
+                    .expect("cycled request")
+                    .mixer_config()
+                    .idle_grace_ns,
+                expected_ms * 1_000_000
+            );
+        }
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).expect("test terminal");
+        let mut hit_map = HitMap::default();
+        app.live_metadata.synthesized_silence = true;
+        terminal
+            .draw(|f| ui::render(f, &app, &mut hit_map))
+            .expect("draw synth silence badge");
+        let screen = collect_screen_text(&terminal);
+        assert!(
+            screen.contains("[Grc:30ms]") && screen.contains("[SYNTH SIL]"),
+            "Panel [2] & [4] must render [Grc:30ms] and [SYNTH SIL]:\n{screen}"
+        );
+
+        app.live_metadata.synthesized_silence = false;
+        terminal
+            .draw(|f| ui::render(f, &app, &mut hit_map))
+            .expect("draw live pcm badge");
+        let live_screen = collect_screen_text(&terminal);
+        assert!(
+            live_screen.contains("[LIVE PCM]"),
+            "Panel [4] must render [LIVE PCM] when synthesized_silence is false:\n{live_screen}"
+        );
     }
 }

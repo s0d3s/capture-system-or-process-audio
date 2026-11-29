@@ -748,22 +748,27 @@ fn render_config_and_plan(frame: &mut Frame, area: Rect, app: &App, hit_map: &mu
     hit_map.register(conv_cols[2], ClickAction::CycleChannels);
 
     let controls_row = 2 + usize::from(wrap_options);
-    let wrap_controls = inner.width < 49 && rows.len() > controls_row + 1;
+    let wrap_controls = inner.width < 61 && rows.len() > controls_row + 1;
     let fmt_cols = if wrap_controls {
-        let first = Layout::horizontal([Constraint::Length(8), Constraint::Min(13)])
-            .split(rows[controls_row]);
-        let second = Layout::horizontal([Constraint::Length(15), Constraint::Min(12)])
+        let first = Layout::horizontal([
+            Constraint::Length(8),
+            Constraint::Length(14),
+            Constraint::Min(14),
+        ])
+        .split(rows[controls_row]);
+        let second = Layout::horizontal([Constraint::Length(12), Constraint::Min(12)])
             .split(rows[controls_row + 1]);
-        [first[0], first[1], second[0], second[1]]
+        [first[0], first[1], first[2], second[0], second[1]]
     } else {
         let columns = Layout::horizontal([
             Constraint::Length(8),
             Constraint::Length(14),
             Constraint::Length(15),
+            Constraint::Length(12),
             Constraint::Min(12),
         ])
         .split(rows[controls_row]);
-        [columns[0], columns[1], columns[2], columns[3]]
+        [columns[0], columns[1], columns[2], columns[3], columns[4]]
     };
 
     frame.render_widget(
@@ -796,6 +801,18 @@ fn render_config_and_plan(frame: &mut Frame, area: Rect, app: &App, hit_map: &mu
     );
     hit_map.register(fmt_cols[2], ClickAction::ToggleSilenceOnIdle);
 
+    let grc_txt = format!("[Grc:{}ms]", app.idle_grace_ms);
+    let grc_fg = if app.silence_on_idle {
+        Color::LightGreen
+    } else {
+        Color::DarkGray
+    };
+    frame.render_widget(
+        Paragraph::new(Span::styled(grc_txt, Style::default().fg(grc_fg))),
+        fmt_cols[3],
+    );
+    hit_map.register(fmt_cols[3], ClickAction::CycleIdleGrace);
+
     let ovf_txt = match app.overflow_policy {
         Overflow::DropOldest => "[DropOldest]",
         Overflow::DropNewest => "[DropNewest]",
@@ -803,9 +820,9 @@ fn render_config_and_plan(frame: &mut Frame, area: Rect, app: &App, hit_map: &mu
     };
     frame.render_widget(
         Paragraph::new(Span::styled(ovf_txt, Style::default().fg(Color::Yellow))),
-        fmt_cols[3],
+        fmt_cols[4],
     );
-    hit_map.register(fmt_cols[3], ClickAction::CycleOverflowPolicy);
+    hit_map.register(fmt_cols[4], ClickAction::CycleOverflowPolicy);
 
     let plan_row = controls_row + if wrap_controls { 2 } else { 1 };
     match &app.current_plan {
@@ -1407,11 +1424,20 @@ fn render_telemetry(frame: &mut Frame, area: Rect, app: &App) {
         _ => "Skew cross-clock".to_owned(),
     };
 
+    let (sil_badge, sil_color) = if app.live_metadata.synthesized_silence {
+        ("[SYNTH SIL] ", Color::Yellow)
+    } else {
+        ("[LIVE PCM] ", Color::LightGreen)
+    };
     lines.push(Line::from(vec![
         Span::styled("Session : ", Style::default().fg(Color::Gray)),
         Span::styled(
+            sil_badge,
+            Style::default().fg(sil_color).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
             format!(
-                "{} frames ({:.1} KiB) | Segs: {} | Mask: 0x{:X}",
+                "{}f ({:.1}KiB) Segs:{} Mask:0x{:X}",
                 app.live_frames,
                 (app.live_bytes as f64) / 1024.0,
                 app.live_segments,
