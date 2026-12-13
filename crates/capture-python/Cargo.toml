@@ -1,6 +1,6 @@
 [package]
 name = "capture-system-or-process-audio-python"
-version = "1.4.1"
+version = "1.4.2"
 edition = "2024"
 rust-version = "1.88"
 publish = false
