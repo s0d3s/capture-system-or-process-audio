@@ -178,7 +178,7 @@ class AdapterDocsExamplesTests(unittest.TestCase):
                         mock.patch.object(
                             _core.DeviceIndexTable,
                             "from_system",
-                            classmethod(lambda cls, *, backends=None: _synthetic_device_table()),
+                            classmethod(lambda cls, *, backends=None, **_kw: _synthetic_device_table()),
                         ),
                         mock.patch.object(cspa, "applications", lambda apps=fake_apps, **kw: list(apps)),
                         mock.patch.object(cspa, "output_devices", lambda **kw: [cspa.device("synth-spk-0")]),

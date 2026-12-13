@@ -27,6 +27,10 @@ pub(crate) fn record_system_audio_tap_verified_granted() {
     SYSTEM_AUDIO_TAP_CACHE.store(1, SeqCst);
 }
 
+pub(crate) fn record_system_audio_tap_denied() {
+    SYSTEM_AUDIO_TAP_CACHE.store(2, SeqCst);
+}
+
 pub fn classify_macos_mic_permission(
     auth_status: i32,
     missing_usage_key: bool,

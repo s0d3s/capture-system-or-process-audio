@@ -272,6 +272,9 @@ pub trait AudioStreamBackend: Send + Sized {
     fn wait_cleanup(&self, timeout: Duration) -> bool;
 
     #[inline]
+    fn arm(&self) {}
+
+    #[inline]
     fn read(&mut self, frames: usize, timeout: Duration) -> Result<ReadResult, ReadError> {
         let cancel = self.default_cancel();
         self.read_with_cancel(frames, timeout, cancel)
@@ -472,6 +475,12 @@ impl<B: AudioStreamBackend> AudioStream<B> {
     #[inline]
     pub fn wait_cleanup(&self, timeout: Duration) -> bool {
         self.inner.wait_cleanup(timeout)
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn arm(&self) {
+        self.inner.arm();
     }
 }
 
@@ -779,6 +788,9 @@ pub trait CaptureManagerBackend: Send + Sized {
     fn resources_done(&self) -> bool;
 
     #[inline]
+    fn arm(&self) {}
+
+    #[inline]
     fn read(&mut self, frames: usize, timeout: Duration) -> Result<ReadResult, ReadError> {
         let cancel = self.default_cancel();
         self.read_with_cancel(frames, timeout, cancel)
@@ -867,6 +879,12 @@ impl<B: CaptureManagerBackend> CaptureManager<B> {
     #[inline]
     pub fn working_format(&self) -> Option<&Arc<Format>> {
         self.inner.working_format()
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn arm(&self) {
+        self.inner.arm();
     }
 
     #[inline]

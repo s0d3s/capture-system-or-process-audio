@@ -107,7 +107,11 @@ impl PolyphaseResampler {
         let step_q = u64::from(out_rate) / g;
         let lead_zeros = POLYPHASE_RESAMPLER_HALF_WING_TAPS - 1;
         let is_resampled = in_rate != out_rate;
-        let polyphase_table = build_polyphase_sinc_table(in_rate, out_rate);
+        let polyphase_table = if is_resampled {
+            build_polyphase_sinc_table(in_rate, out_rate)
+        } else {
+            Vec::new()
+        };
         let history_cap = if is_resampled {
             (POLYPHASE_RESAMPLER_TAPS
                 + max_input_frames_per_call.max(POLYPHASE_RESAMPLER_HALF_WING_TAPS)
@@ -309,6 +313,7 @@ impl PolyphaseResampler {
 /// Preallocated output converter running off acquisition threads.
 pub struct OutputConverter {
     input_format: Format,
+    f32_identity: bool,
     config: OutputConverterConfig,
     max_frames_per_block: usize,
     mapping: ChannelMappingKind,
@@ -320,6 +325,37 @@ pub struct OutputConverter {
     resampled_scratch: Vec<f32>,
 }
 
+pub(crate) struct PreparedInput {
+    format: Format,
+    mapping: ChannelMappingKind,
+    pub(crate) resampler: PolyphaseResampler,
+}
+
+impl PreparedInput {
+    fn new(format: Format, target: &Format, max_frames: usize) -> Result<Self, Reason> {
+        let mapping = validate_channel_mapping(&format, target)?;
+        let resampler = PolyphaseResampler::new(
+            format.rate(),
+            target.rate(),
+            usize::from(target.channels()),
+            max_frames,
+        )?;
+        Ok(Self {
+            format,
+            mapping,
+            resampler,
+        })
+    }
+
+    fn is_f32_identity(&self, target: &Format) -> bool {
+        !self.resampler.is_resampled()
+            && self.mapping == ChannelMappingKind::Identity
+            && self.format.sample() == SampleType::F32
+            && target.sample() == SampleType::F32
+            && self.format.order() == target.order()
+    }
+}
+
 impl OutputConverter {
     pub fn new(
         input_format: Format,
@@ -329,33 +365,45 @@ impl OutputConverter {
         if max_frames_per_block == 0 {
             return Err(Reason::InvalidFormat);
         }
-        let mapping = validate_channel_mapping(&input_format, &config.target_format)?;
         let in_ch = usize::from(input_format.channels());
         let out_ch = usize::from(config.target_format.channels());
-        let resampler = PolyphaseResampler::new(
-            input_format.rate(),
-            config.target_format.rate(),
-            out_ch,
-            max_frames_per_block,
-        )?;
+        let prepared =
+            PreparedInput::new(input_format, &config.target_format, max_frames_per_block)?;
+        let is_f32_identity = prepared.is_f32_identity(&config.target_format);
+        let PreparedInput {
+            format: input_format,
+            mapping,
+            resampler,
+        } = prepared;
         let resampled_cap = if resampler.is_resampled() {
             resampler.max_output_frames(max_frames_per_block) * out_ch
         } else {
             0
         };
+        let (decode_cap, mapped_cap) = if is_f32_identity {
+            (0, 0)
+        } else {
+            (max_frames_per_block * in_ch, max_frames_per_block * out_ch)
+        };
 
         Ok(Self {
             input_format,
+            f32_identity: is_f32_identity,
             config,
             max_frames_per_block,
             mapping,
             resampler,
             sample_counter: 0,
             stats: ConversionStats::default(),
-            decode_scratch: Vec::with_capacity(max_frames_per_block * in_ch),
-            mapped_scratch: Vec::with_capacity(max_frames_per_block * out_ch),
+            decode_scratch: Vec::with_capacity(decode_cap),
+            mapped_scratch: Vec::with_capacity(mapped_cap),
             resampled_scratch: Vec::with_capacity(resampled_cap),
         })
+    }
+
+    #[inline]
+    pub fn is_f32_identity(&self) -> bool {
+        self.f32_identity
     }
 
     pub fn input_format(&self) -> &Format {
@@ -402,19 +450,39 @@ impl OutputConverter {
 
     /// Reset converter history at a continuity/format boundary or reconfigure for a new native input format.
     pub fn reset_for_input_format(&mut self, new_input_format: Format) -> Result<(), Reason> {
-        let mapping = validate_channel_mapping(&new_input_format, &self.config.target_format)?;
+        let next = self.prepare_input(new_input_format)?;
+        self.commit_input(next);
+        Ok(())
+    }
+
+    pub(crate) fn prepare_input(&self, format: Format) -> Result<PreparedInput, Reason> {
+        PreparedInput::new(
+            format,
+            &self.config.target_format,
+            self.max_frames_per_block,
+        )
+    }
+
+    pub(crate) fn commit_input(&mut self, next: PreparedInput) {
+        self.f32_identity = next.is_f32_identity(&self.config.target_format);
+        let PreparedInput {
+            format: new_input_format,
+            mapping,
+            resampler,
+        } = next;
         let in_ch = usize::from(new_input_format.channels());
         let out_ch = usize::from(self.config.target_format.channels());
-        let resampler = PolyphaseResampler::new(
-            new_input_format.rate(),
-            self.config.target_format.rate(),
-            out_ch,
-            self.max_frames_per_block,
-        )?;
-        let needed_decode = self.max_frames_per_block * in_ch;
-        if self.decode_scratch.capacity() < needed_decode {
-            self.decode_scratch
-                .reserve(needed_decode - self.decode_scratch.len());
+        if !self.f32_identity {
+            let needed_decode = self.max_frames_per_block * in_ch;
+            if self.decode_scratch.capacity() < needed_decode {
+                self.decode_scratch
+                    .reserve(needed_decode - self.decode_scratch.len());
+            }
+            let needed_mapped = self.max_frames_per_block * out_ch;
+            if self.mapped_scratch.capacity() < needed_mapped {
+                self.mapped_scratch
+                    .reserve(needed_mapped - self.mapped_scratch.len());
+            }
         }
         if resampler.is_resampled() {
             let needed_resampled = resampler.max_output_frames(self.max_frames_per_block) * out_ch;
@@ -427,7 +495,46 @@ impl OutputConverter {
         self.mapping = mapping;
         self.resampler = resampler;
         self.stats.reset_boundaries = self.stats.reset_boundaries.saturating_add(1);
-        Ok(())
+    }
+
+    #[inline]
+    fn sanitize_identity(&mut self, frames: usize, out: &mut [u8]) {
+        let count = out.len() / 4;
+        let decode = |b| match self.input_format.order() {
+            ByteOrder::Little => u32::from_le_bytes(b),
+            ByteOrder::Big => u32::from_be_bytes(b),
+        };
+        let mut clipped = 0u64;
+        let mut nonfinite = 0u64;
+        let mut check = |chunk: &mut [u8; 4]| {
+            // Magnitude bits above 1.0 also include both infinities and all NaNs.
+            let magnitude = decode(*chunk) & 0x7fff_ffff;
+            if magnitude > 1.0f32.to_bits() {
+                if magnitude >= f32::INFINITY.to_bits() {
+                    *chunk = [0; 4];
+                    nonfinite += 1;
+                } else {
+                    clipped += 1;
+                }
+            }
+        };
+        let (groups, tail) = out.as_chunks_mut::<4>().0.as_chunks_mut::<16>();
+        for group in groups {
+            // Keep the common in-range check vectorizable without a per-sample branch.
+            let exceptional = group.iter().fold(false, |any, &b| {
+                any | ((decode(b) & 0x7fff_ffff) > 1.0f32.to_bits())
+            });
+            if exceptional {
+                group.iter_mut().for_each(&mut check);
+            }
+        }
+        tail.iter_mut().for_each(check);
+        self.sample_counter = self.sample_counter.wrapping_add(count as u64);
+        self.stats.nonfinite_samples = self.stats.nonfinite_samples.saturating_add(nonfinite);
+        self.stats.clipped_samples = self.stats.clipped_samples.saturating_add(clipped);
+        self.stats.input_frames = self.stats.input_frames.saturating_add(frames as u64);
+        self.stats.output_frames = self.stats.output_frames.saturating_add(frames as u64);
+        self.stats.destination_writes = self.stats.destination_writes.saturating_add(1);
     }
 
     /// Convert packed input PCM bytes into `out_bytes` without heap allocation when within preallocated capacity.
@@ -444,6 +551,13 @@ impl OutputConverter {
         if in_frames == 0 {
             out_bytes.clear();
             return Ok(0);
+        }
+
+        if self.is_f32_identity() {
+            out_bytes.clear();
+            out_bytes.extend_from_slice(in_bytes);
+            self.sanitize_identity(in_frames, out_bytes);
+            return Ok(in_frames);
         }
 
         self.decode_scratch.clear();
@@ -495,6 +609,17 @@ impl OutputConverter {
             return Ok(0);
         }
 
+        if self.is_f32_identity() {
+            out_bytes.resize(in_samples.len() * 4, 0);
+            for (chunk, value) in out_bytes.as_chunks_mut::<4>().0.iter_mut().zip(in_samples) {
+                *chunk = match self.input_format.order() {
+                    ByteOrder::Little => value.to_le_bytes(),
+                    ByteOrder::Big => value.to_be_bytes(),
+                };
+            }
+            self.sanitize_identity(in_frames, out_bytes);
+            return Ok(in_frames);
+        }
         self.mapped_scratch.clear();
         match self.mapping {
             ChannelMappingKind::Identity => {
@@ -901,27 +1026,28 @@ impl InputNormalizer {
         out_f32: &mut Vec<f32>,
     ) -> Result<usize, Reason> {
         let in_frames = self.input_format.frames_in(in_bytes.len())?;
-        out_f32.clear();
         if in_frames == 0 {
+            out_f32.clear();
             return Ok(0);
         }
 
         if self.identity_bypass {
-            for chunk in in_bytes.as_chunks::<4>().0 {
-                let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                if val.is_finite() {
-                    out_f32.push(val);
-                } else {
-                    self.stats.nonfinite_samples = self.stats.nonfinite_samples.saturating_add(1);
-                    out_f32.push(0.0);
-                }
+            let samples = in_bytes.as_chunks::<4>().0;
+            out_f32.resize(samples.len(), 0.0);
+            let mut nonfinite = 0u64;
+            for (dest, &chunk) in out_f32.iter_mut().zip(samples) {
+                let value = f32::from_le_bytes(chunk);
+                nonfinite += u64::from(!value.is_finite());
+                *dest = if value.is_finite() { value } else { 0.0 };
             }
+            self.stats.nonfinite_samples = self.stats.nonfinite_samples.saturating_add(nonfinite);
             self.stats.input_frames = self.stats.input_frames.saturating_add(in_frames as u64);
             self.stats.output_frames = self.stats.output_frames.saturating_add(in_frames as u64);
             self.stats.destination_writes = self.stats.destination_writes.saturating_add(1);
             return Ok(in_frames);
         }
 
+        out_f32.clear();
         if in_frames * usize::from(self.input_format.channels()) > self.decode_scratch.capacity() {
             return Err(Reason::Capacity(CapacityError::ExceedsByteCeiling));
         }
@@ -1588,6 +1714,109 @@ mod tests {
             evaluate_format_change(&unknown_stereo, &stereo_96k, OnFormatChange::Fail, None),
             Err(Reason::FormatChanged)
         );
+    }
+
+    #[test]
+    fn identity_scan_handles_exceptional_groups_and_partial_tail_in_both_orders() {
+        for order in [ByteOrder::Little, ByteOrder::Big] {
+            let fmt = Format::new(
+                SampleType::F32,
+                order,
+                48_000,
+                1,
+                Layout::Known(Arc::from([Channel::Mono])),
+            )
+            .unwrap();
+            let mut conv = OutputConverter::new(
+                fmt.clone(),
+                OutputConverterConfig::new(fmt, DitherMode::None),
+                35,
+            )
+            .unwrap();
+            let mut input = [0.25f32; 35];
+            input[0] = -0.0;
+            input[15] = f32::NEG_INFINITY;
+            input[16] = 1.25;
+            input[32] = -1.5;
+            input[34] = f32::NAN;
+            let encode = |v: &f32| match order {
+                ByteOrder::Little => v.to_le_bytes(),
+                ByteOrder::Big => v.to_be_bytes(),
+            };
+            let packed: Vec<_> = input.iter().flat_map(encode).collect();
+            input[15] = 0.0;
+            input[34] = 0.0;
+            let mut out = Vec::with_capacity(packed.len());
+            assert_eq!(conv.convert_into(&packed, &mut out).unwrap(), 35);
+            assert_eq!(out, input.iter().flat_map(encode).collect::<Vec<_>>());
+            assert_eq!(conv.stats().clipped_samples, 2);
+            assert_eq!(conv.stats().nonfinite_samples, 2);
+        }
+    }
+
+    #[test]
+    fn identity_f32_output_converter_skips_sinc_table_sanitizes_nonfinite_and_adapts_on_switch() {
+        let stereo_48k = Format::new(
+            SampleType::F32,
+            ByteOrder::Little,
+            48_000,
+            2,
+            Layout::Known(Arc::from([Channel::FrontLeft, Channel::FrontRight])),
+        )
+        .unwrap();
+        let cfg = OutputConverterConfig::new(stereo_48k.clone(), DitherMode::None);
+        let mut conv = OutputConverter::new(stereo_48k.clone(), cfg, 480).unwrap();
+        assert!(conv.is_f32_identity());
+        assert_eq!(conv.resampler.polyphase_table.capacity(), 0);
+        assert_eq!(conv.decode_scratch.capacity(), 0);
+        assert_eq!(conv.mapped_scratch.capacity(), 0);
+
+        let mut in_bytes = Vec::with_capacity(16);
+        in_bytes.extend_from_slice(&0.25f32.to_le_bytes());
+        in_bytes.extend_from_slice(&f32::NAN.to_le_bytes());
+        in_bytes.extend_from_slice(&(-0.5f32).to_le_bytes());
+        in_bytes.extend_from_slice(&f32::INFINITY.to_le_bytes());
+        let mut out = Vec::with_capacity(16);
+        let produced = conv.convert_into(&in_bytes, &mut out).unwrap();
+        assert_eq!(produced, 2);
+        assert_eq!(conv.stats().nonfinite_samples, 2);
+        assert_eq!(conv.stats().input_frames, 2);
+        assert_eq!(conv.stats().output_frames, 2);
+        let samples: Vec<f32> = out
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        assert_eq!(samples, vec![0.25, 0.0, -0.5, 0.0]);
+
+        let values = [-1.25f32, 1.5, f32::NAN, -0.0];
+        let packed: Vec<_> = values.iter().flat_map(|s| s.to_le_bytes()).collect();
+        let allocs = allocation_counter::measure(|| {
+            conv.convert_f32_into(&values, &mut out).unwrap();
+        });
+        assert_eq!(allocs.count_total, 0);
+        let expected = out.clone();
+        conv.convert_into(&packed, &mut out).unwrap();
+        assert_eq!(out, expected);
+        assert_eq!(conv.stats().clipped_samples, 4);
+        assert_eq!(conv.stats().nonfinite_samples, 4);
+
+        let mono_44k1 = Format::new(
+            SampleType::F32,
+            ByteOrder::Little,
+            44_100,
+            1,
+            Layout::Known(Arc::from([Channel::Mono])),
+        )
+        .unwrap();
+        conv.reset_for_input_format(mono_44k1).unwrap();
+        assert!(!conv.is_f32_identity());
+        assert!(conv.resampler.is_resampled());
+        assert!(!conv.resampler.polyphase_table.is_empty());
+        let mono_in: Vec<u8> = (0..160).flat_map(|_| 0.125f32.to_le_bytes()).collect();
+        let resampled_frames = conv.convert_into(&mono_in, &mut out).unwrap();
+        assert!(resampled_frames > 0);
     }
 
     #[test]

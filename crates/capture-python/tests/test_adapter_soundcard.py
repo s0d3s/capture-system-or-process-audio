@@ -209,6 +209,38 @@ class SoundCardAdapterTests(unittest.TestCase):
             t.join(timeout=20.0)
         self.assertEqual(errors, [])
 
+    def test_06_endpoint_only_speaker_and_mic_queries_preserve_error_contracts(self) -> None:
+        from unittest import mock
+
+        svc = cspa.DiscoveryService()
+        svc.seed_demo_inventory()
+        captured: list[cspa.DiscoveryQuery] = []
+
+        def fake_discover_query(query: cspa.DiscoveryQuery) -> cspa.TargetCatalog:
+            captured.append(query)
+            return svc.discover_query(query)
+
+        with mock.patch.object(cspa, "discover_query", side_effect=fake_discover_query):
+            spk = sc.default_speaker()
+            self.assertEqual(spk.name, "Default Speakers")
+            self.assertFalse(captured[-1].include_applications)
+            self.assertFalse(captured[-1].include_processes)
+            self.assertFalse(captured[-1].include_inputs)
+            self.assertTrue(captured[-1].include_output_devices)
+
+            spks = sc.all_speakers()
+            self.assertEqual(len(spks), 1)
+            self.assertFalse(captured[-1].include_inputs)
+
+            mics_phys = sc.all_microphones(include_loopback=False)
+            self.assertEqual(len(mics_phys), 1)
+            self.assertTrue(captured[-1].include_inputs)
+            self.assertFalse(captured[-1].include_output_devices)
+
+            # Passing an input microphone name to get_speaker() still raises ValueError:
+            with self.assertRaises(ValueError):
+                sc.get_speaker("Default Microphone")
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(SoundCardAdapterTests)

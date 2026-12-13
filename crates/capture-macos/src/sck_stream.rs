@@ -25,7 +25,7 @@ use crate::coreaudio_stream::{
     pack_planar_or_interleaved_f32_into_bytes,
 };
 use crate::discovery::{query_macos_default_input_uid_now, query_macos_default_output_uid_now};
-use crate::proc_info::inspect_bsd_process;
+use crate::proc_info::inspect_bsd_process_with_path;
 #[cfg(target_os = "macos")]
 use std::sync::Mutex;
 use std::sync::{
@@ -160,6 +160,11 @@ impl AudioStreamBackend for ScreenCaptureKitStream {
         self.poll_read_into_with_cancel(destination, frames, timeout, cancel)
     }
 
+    #[inline]
+    fn arm(&self) {
+        self.arm();
+    }
+
     fn stop(&self, mode: Stop) {
         let _ = self.ended.compare_exchange(0, 1, SeqCst, SeqCst);
         signal_stream_stop(&self.control, &self.stop, &self.ready, mode);
@@ -204,20 +209,37 @@ mod imp {
         ordering::Producer,
         schema::{ByteOrder, Channel, Layout, SampleType},
     };
-    use crate::coreaudio_stream::{POOL_SLOTS, QUEUE_SLOTS, publish_macos_packet};
+    use crate::coreaudio_stream::{
+        POOL_SLOTS, QUEUE_SLOTS, advance_split_chunk_timestamp_ns, publish_macos_packet,
+    };
     use crate::native_bridge::NativeSckStreamHandle;
     use std::ffi::{c_float, c_void};
     use std::sync::atomic::AtomicU64;
 
+    struct SckCallbackSlot {
+        producer: Producer,
+        scratch: Vec<u8>,
+    }
+
     struct SckCallbackCtx {
         armed: Arc<AtomicBool>,
-        producer: Mutex<Producer>,
+        slot: Mutex<SckCallbackSlot>,
         policy: Overflow,
         ready: Arc<ReadySignal>,
         sequence: AtomicU64,
         segment: AtomicU64,
         frame_cursor: AtomicU64,
-        scratch: Mutex<Vec<u8>>,
+        _callback_reservation: StorageReservation,
+    }
+
+    unsafe extern "C" fn release_sck_callback_ctx(user_data: *mut c_void) {
+        if !user_data.is_null() {
+            // SAFETY: `user_data` was created via `Arc::into_raw` when opening `SCStream` and is
+            // released at most once via atomic exchange in `CspaSckOutputDelegate`.
+            unsafe {
+                drop(Arc::from_raw(user_data.cast::<SckCallbackCtx>()));
+            }
+        }
     }
 
     unsafe extern "C" fn on_sck_packet(
@@ -229,8 +251,9 @@ mod imp {
         timestamp_ns: u64,
         timestamp_valid: u32,
     ) {
-        // SAFETY: `user_data` points to `SckCallbackCtx` pinned for the SCStream's lifetime;
-        // `scratch` is preallocated (`MAX_FRAMES_PER_SLOT * 8` bytes), so 0 heap allocations occur.
+        // SAFETY: `user_data` points to a refcounted `Arc<SckCallbackCtx>` retained by
+        // `CspaSckOutputDelegate` until disarmed and drained on its serial queue; `try_lock()`
+        // avoids blocking on the callback queue and `scratch` is preallocated (`0` heap allocs).
         unsafe {
             if user_data.is_null()
                 || buffer_ptrs.is_null()
@@ -243,12 +266,15 @@ mod imp {
             if !ctx.armed.load(SeqCst) {
                 return;
             }
-            let mut prod = ctx.producer.lock().unwrap_or_else(|e| e.into_inner());
-            let mut scratch = ctx.scratch.lock().unwrap_or_else(|e| e.into_inner());
-            let acquired = prod.trace().map(|_| Instant::now());
-            let total_chans = prod.pool().format().channels() as usize;
-            let bpf = prod.pool().format().bytes_per_frame();
-            let ts = (timestamp_valid != 0 && timestamp_ns > 0).then_some(timestamp_ns);
+            let Ok(mut guard) = ctx.slot.try_lock() else {
+                return;
+            };
+            let acquired = guard.producer.trace().map(|_| Instant::now());
+            let fmt = guard.producer.pool().format();
+            let total_chans = fmt.channels() as usize;
+            let rate_hz = fmt.rate();
+            let bpf = fmt.bytes_per_frame();
+            let base_ts = (timestamp_valid != 0 && timestamp_ns > 0).then_some(timestamp_ns);
 
             let nbufs = (num_buffers as usize).min(8);
             let mut rem = frames as usize;
@@ -267,6 +293,10 @@ mod imp {
                         std::slice::from_raw_parts(ptr.add(frame_off * ch), chunk_frames * ch);
                     *slot = (slice, ch);
                 }
+                let SckCallbackSlot {
+                    ref mut producer,
+                    ref mut scratch,
+                } = *guard;
                 if pack_planar_or_interleaved_f32_into_bytes(
                     &planes[..nbufs],
                     chunk_frames,
@@ -275,16 +305,17 @@ mod imp {
                 )
                 .is_ok()
                 {
+                    let chunk_ts = advance_split_chunk_timestamp_ns(base_ts, frame_off, rate_hz);
                     let mut seq = ctx.sequence.load(SeqCst);
                     let mut seg = ctx.segment.load(SeqCst);
                     let mut cur = ctx.frame_cursor.load(SeqCst);
                     publish_macos_packet(
-                        &mut prod,
+                        producer,
                         &scratch[..chunk_bytes],
                         false,
                         false,
                         chunk_frames,
-                        ts,
+                        chunk_ts,
                         2,
                         &mut seq,
                         &mut seg,
@@ -314,7 +345,7 @@ mod imp {
         if timing == TimingRequirement::Precise {
             return Err(CapabilityError::PreciseTimingUnqualified);
         }
-        let rec = inspect_bsd_process(target_identity.pid)?;
+        let rec = inspect_bsd_process_with_path(target_identity.pid, false)?;
         if target_identity.generation != 0 && rec.start_time_us != target_identity.generation {
             return Err(CapabilityError::PidReused);
         }
@@ -351,6 +382,7 @@ mod imp {
             .reserve(limits, metadata_bytes)
             .map_err(|_| CapabilityError::CapacityExceeded)?;
         let retained_reservation = reservation.retain();
+        let callback_reservation = reservation.retain();
         let pool = Pool::new_reserved(limits, MAX_FRAMES_PER_SLOT, format.clone(), reservation)
             .map_err(|_| CapabilityError::CapacityExceeded)?;
         let (producer, reader) = if let Some(ref tr) = trace {
@@ -376,24 +408,32 @@ mod imp {
 
         let worker = thread::spawn(move || {
             let _exit_guard = exit_guard;
-            let cb_ctx = Box::new(SckCallbackCtx {
+            let control_for_worker = producer.control_handle();
+            let cb_ctx = Arc::new(SckCallbackCtx {
                 armed: armed_worker,
-                producer: Mutex::new(producer),
+                slot: Mutex::new(SckCallbackSlot {
+                    producer,
+                    scratch: vec![0u8; MAX_FRAMES_PER_SLOT * stride],
+                }),
                 policy: overflow,
                 ready: ready_worker.clone(),
                 sequence: AtomicU64::new(0),
                 segment: AtomicU64::new(1),
                 frame_cursor: AtomicU64::new(0),
-                scratch: Mutex::new(vec![0u8; MAX_FRAMES_PER_SLOT * stride]),
+                _callback_reservation: callback_reservation,
             });
-            let cb_ptr: *mut c_void =
-                (&*cb_ctx as *const SckCallbackCtx as *mut SckCallbackCtx).cast();
+            // Warm macOS lazy `pthread_mutex_t` allocation on the worker thread prior to callback arming.
+            drop(cb_ctx.slot.lock().unwrap_or_else(|e| e.into_inner()));
+            let cb_ptr = Arc::into_raw(Arc::clone(&cb_ctx))
+                .cast_mut()
+                .cast::<c_void>();
 
             let mut handle = match NativeSckStreamHandle::open(
                 target_identity.pid,
                 exclude_current_process,
                 on_sck_packet,
                 cb_ptr,
+                Some(release_sck_callback_ctx),
             ) {
                 Ok(h) => h,
                 Err(err) => {
@@ -401,19 +441,20 @@ mod imp {
                     return;
                 }
             };
-            let _ = init_tx.send(Ok(()));
-
-            while !stop_worker.load(SeqCst) {
-                let stopping = cb_ctx
-                    .producer
+            if stop_worker.load(SeqCst) {
+                handle.close();
+                cb_ctx
+                    .slot
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .control_handle()
-                    .stopping();
-                if stopping {
-                    break;
-                }
-                match inspect_bsd_process(target_identity.pid) {
+                    .producer
+                    .close();
+                return;
+            }
+            let _ = init_tx.send(Ok(()));
+
+            while !stop_worker.load(SeqCst) && !control_for_worker.stopping() {
+                match inspect_bsd_process_with_path(target_identity.pid, false) {
                     Ok(cur)
                         if target_identity.generation == 0
                             || cur.start_time_us == target_identity.generation => {}
@@ -422,7 +463,7 @@ mod imp {
                         break;
                     }
                 }
-                if stop_worker.load(SeqCst) {
+                if stop_worker.load(SeqCst) || control_for_worker.stopping() {
                     break;
                 }
                 if let Some(ref mon) = exit_mon_worker {
@@ -438,15 +479,16 @@ mod imp {
             handle.close();
             let _ = ended_worker.compare_exchange(0, 1, SeqCst, SeqCst);
             cb_ctx
-                .producer
+                .slot
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
+                .producer
                 .close();
             ready_worker.notify();
         });
 
         let lifecycle = spawner.bind(worker);
-        match init_rx.recv_timeout(Duration::from_secs(5)) {
+        match init_rx.recv_timeout(Duration::from_secs(16)) {
             Ok(Ok(())) => {
                 let control = reader.control_handle();
                 Ok(ScreenCaptureKitStream {
@@ -472,10 +514,11 @@ mod imp {
                 Err(err)
             }
             Err(_) => {
+                stop.store(true, SeqCst);
                 if let Some(ref mon) = exit_monitor {
                     mon.wake();
                 }
-                let _ = lifecycle.wait(Duration::from_millis(500));
+                let _ = lifecycle.wait(Duration::from_secs(3));
                 Err(CapabilityError::ServerUnavailable)
             }
         }
@@ -617,7 +660,7 @@ impl PlatformStream {
                         let id = target
                             .process_identity()
                             .ok_or(CapabilityError::InvalidTarget)?;
-                        let _ = inspect_bsd_process(id.pid)?;
+                        let _ = inspect_bsd_process_with_path(id.pid, false)?;
                         crate::permissions::maybe_auto_request_sck_permission(permission_policy);
                         open_sck_app_point(id, false, overflow, timing, &budget, false)
                             .map(Self::ScreenCaptureKit)
@@ -746,6 +789,15 @@ impl AudioStreamBackend for PlatformStream {
             Self::CoreAudio(s) => s.stop(mode),
             Self::CoreAudioInput(s) => s.stop(mode),
             Self::ScreenCaptureKit(s) => s.stop(mode),
+        }
+    }
+
+    #[inline]
+    fn arm(&self) {
+        match self {
+            Self::CoreAudio(s) => s.arm(),
+            Self::CoreAudioInput(s) => s.arm(),
+            Self::ScreenCaptureKit(s) => s.arm(),
         }
     }
 

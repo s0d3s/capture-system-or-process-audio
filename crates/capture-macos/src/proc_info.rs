@@ -126,7 +126,10 @@ mod imp {
         fn getrusage(who: c_int, usage: *mut RUsage) -> c_int;
     }
 
-    pub fn inspect_bsd_process(pid: u32) -> Result<BsdProcRecord, CapabilityError> {
+    pub fn inspect_bsd_process_with_path(
+        pid: u32,
+        need_path: bool,
+    ) -> Result<BsdProcRecord, CapabilityError> {
         if pid == 0 {
             return Err(CapabilityError::InvalidTarget);
         }
@@ -165,29 +168,33 @@ mod imp {
         } else {
             c_chars_to_string(&info.pbi_comm)
         };
-        let mut path_buf = [0u8; PROC_PIDPATHINFO_MAXSIZE];
-        // SAFETY: `path_buf` has `PROC_PIDPATHINFO_MAXSIZE` writable bytes.
-        let path_len = unsafe {
-            proc_pidpath(
-                pid as c_int,
-                path_buf.as_mut_ptr().cast::<c_void>(),
-                PROC_PIDPATHINFO_MAXSIZE as u32,
-            )
-        };
-        let exe_path = if path_len > 0 {
-            std::str::from_utf8(&path_buf[..(path_len as usize)])
-                .ok()
-                .map(|s| s.trim_end_matches('\0').to_owned())
-                .filter(|s| !s.is_empty())
-                .map(|raw| {
-                    if let Some(canon) = canonicalize_macos_code_sign_clone_path(&raw)
-                        && std::path::Path::new(&canon).exists()
-                    {
-                        canon
-                    } else {
-                        raw
-                    }
-                })
+        let exe_path = if need_path {
+            let mut path_buf = [0u8; PROC_PIDPATHINFO_MAXSIZE];
+            // SAFETY: `path_buf` has `PROC_PIDPATHINFO_MAXSIZE` writable bytes.
+            let path_len = unsafe {
+                proc_pidpath(
+                    pid as c_int,
+                    path_buf.as_mut_ptr().cast::<c_void>(),
+                    PROC_PIDPATHINFO_MAXSIZE as u32,
+                )
+            };
+            if path_len > 0 {
+                std::str::from_utf8(&path_buf[..(path_len as usize)])
+                    .ok()
+                    .map(|s| s.trim_end_matches('\0').to_owned())
+                    .filter(|s| !s.is_empty())
+                    .map(|raw| {
+                        if let Some(canon) = canonicalize_macos_code_sign_clone_path(&raw)
+                            && std::path::Path::new(&canon).exists()
+                        {
+                            canon
+                        } else {
+                            raw
+                        }
+                    })
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -198,6 +205,10 @@ mod imp {
             exe_path,
             start_time_us,
         })
+    }
+
+    pub fn inspect_bsd_process(pid: u32) -> Result<BsdProcRecord, CapabilityError> {
+        inspect_bsd_process_with_path(pid, true)
     }
 
     pub fn collect_bsd_proc_table() -> Result<BTreeMap<u32, BsdProcRecord>, CapabilityError> {
@@ -255,13 +266,16 @@ mod imp {
 }
 
 /// Inspect `(BsdProcRecord)` for `pid` on macOS (or deterministic fallback on non-macOS hosts).
-pub fn inspect_bsd_process(pid: u32) -> Result<BsdProcRecord, CapabilityError> {
+pub fn inspect_bsd_process_with_path(
+    pid: u32,
+    need_path: bool,
+) -> Result<BsdProcRecord, CapabilityError> {
     if pid == 0 {
         return Err(CapabilityError::InvalidTarget);
     }
     #[cfg(target_os = "macos")]
     {
-        imp::inspect_bsd_process(pid)
+        imp::inspect_bsd_process_with_path(pid, need_path)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -269,12 +283,82 @@ pub fn inspect_bsd_process(pid: u32) -> Result<BsdProcRecord, CapabilityError> {
             pid,
             ppid: 1,
             comm: format!("proc-{pid}"),
-            exe_path: Some(format!(
-                "/Applications/Proc{pid}.app/Contents/MacOS/proc-{pid}"
-            )),
+            exe_path: need_path
+                .then(|| format!("/Applications/Proc{pid}.app/Contents/MacOS/proc-{pid}")),
             start_time_us: u64::from(pid) * 1_000,
         })
     }
+}
+
+pub fn inspect_bsd_process(pid: u32) -> Result<BsdProcRecord, CapabilityError> {
+    inspect_bsd_process_with_path(pid, true)
+}
+
+/// Build an on-demand BSD process map covering `roots`, live audio `candidate_pids`, and
+/// upward `ppid` ancestry chains without enumerating unrelated OS processes.
+pub fn collect_targeted_bsd_proc_map(
+    roots: &[u32],
+    candidate_pids: &[u32],
+    include_tree: bool,
+) -> BTreeMap<u32, BsdProcRecord> {
+    let mut map = BTreeMap::new();
+    for &root_pid in roots {
+        if root_pid == 0 || map.contains_key(&root_pid) {
+            continue;
+        }
+        if let Ok(rec) = inspect_bsd_process_with_path(root_pid, include_tree) {
+            map.insert(root_pid, rec);
+        }
+    }
+    if !include_tree {
+        for &cand_pid in candidate_pids {
+            if cand_pid == 0 || map.contains_key(&cand_pid) || !roots.contains(&cand_pid) {
+                continue;
+            }
+            if let Ok(rec) = inspect_bsd_process_with_path(cand_pid, false) {
+                map.insert(cand_pid, rec);
+            }
+        }
+        return map;
+    }
+
+    for &cand_pid in candidate_pids {
+        if cand_pid == 0 {
+            continue;
+        }
+        let mut cur_ppid = if let Some(existing) = map.get(&cand_pid) {
+            existing.ppid
+        } else if let Ok(rec) = inspect_bsd_process_with_path(cand_pid, true) {
+            let ppid = rec.ppid;
+            map.insert(cand_pid, rec);
+            ppid
+        } else {
+            continue;
+        };
+
+        let mut hops = 0usize;
+        while cur_ppid > 1 && hops < 64 {
+            if let Some(parent) = map.get(&cur_ppid) {
+                if parent.ppid == cur_ppid {
+                    break;
+                }
+                cur_ppid = parent.ppid;
+                hops += 1;
+                continue;
+            }
+            let Ok(parent_rec) = inspect_bsd_process_with_path(cur_ppid, false) else {
+                break;
+            };
+            let next_ppid = parent_rec.ppid;
+            map.insert(cur_ppid, parent_rec);
+            if next_ppid == cur_ppid {
+                break;
+            }
+            cur_ppid = next_ppid;
+            hops += 1;
+        }
+    }
+    map
 }
 
 pub fn inspect_process_executable(pid: u32) -> Result<(ProcessIdentity, String), CapabilityError> {

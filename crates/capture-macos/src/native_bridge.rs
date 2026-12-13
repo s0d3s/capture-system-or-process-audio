@@ -18,6 +18,13 @@ mod imp {
 
     #[repr(C)]
     #[derive(Clone, Copy, Debug)]
+    pub struct CspaMacProcessObjectLite {
+        pub object_id: u32,
+        pub pid: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
     pub struct CspaMacOutputDevice {
         pub object_id: u32,
         pub is_default: u32,
@@ -66,6 +73,8 @@ mod imp {
         timestamp_valid: u32,
     );
 
+    pub type CspaReleaseUserDataFn = Option<unsafe extern "C" fn(user_data: *mut c_void)>;
+
     unsafe extern "C" {
         fn cspa_mac_os_version(major_out: *mut u32, minor_out: *mut u32, patch_out: *mut u32);
         fn cspa_mac_sck_preflight() -> c_int;
@@ -77,12 +86,23 @@ mod imp {
         fn cspa_mac_system_audio_tap_preflight() -> c_int;
         fn cspa_mac_request_system_audio_tap() -> c_int;
         fn cspa_mac_open_privacy_settings(kind_code: c_int) -> c_int;
+        fn cspa_mac_list_process_pids(
+            out_buf: *mut CspaMacProcessObjectLite,
+            max_items: u32,
+            out_count: *mut u32,
+        ) -> c_int;
         fn cspa_mac_list_process_objects(
             out_buf: *mut CspaMacProcessObject,
             max_items: u32,
             out_count: *mut u32,
         ) -> c_int;
         fn cspa_mac_translate_pid_to_process_object(pid: u32, out_object_id: *mut u32) -> c_int;
+        fn cspa_mac_copy_default_device_uid(
+            is_input: c_int,
+            out_uid: *mut c_char,
+            uid_cap: u32,
+        ) -> c_int;
+        fn cspa_mac_has_public_audio_device(is_input: c_int) -> c_int;
         fn cspa_mac_list_output_devices(
             out_buf: *mut CspaMacOutputDevice,
             max_items: u32,
@@ -101,6 +121,17 @@ mod imp {
             out_rate_hz: *mut u32,
             out_transport_type: *mut u32,
         ) -> c_int;
+        fn cspa_mac_validate_asbd_fields(
+            format_id: u32,
+            format_flags: u32,
+            bits_per_channel: u32,
+            sample_rate: c_double,
+            channels_per_frame: u32,
+            bytes_per_frame: u32,
+            out_rate_hz: *mut u32,
+            out_channels: *mut u32,
+        ) -> c_int;
+        fn cspa_mac_cmtime_value_timescale_to_ns(value: i64, timescale: i32, flags: u32) -> u64;
         fn cspa_mac_list_sck_applications(
             out_buf: *mut CspaMacSckApp,
             max_items: u32,
@@ -111,7 +142,7 @@ mod imp {
             max_items: u32,
             out_count: *mut u32,
         ) -> c_int;
-        fn cspa_mac_open_coreaudio_tap(
+        fn cspa_mac_prepare_coreaudio_tap(
             process_objects: *const u32,
             process_count: u32,
             is_process_tap: c_int,
@@ -121,8 +152,10 @@ mod imp {
             user_data: *mut c_void,
             out_rate_hz: *mut u32,
             out_channels: *mut u32,
+            out_buffer_frames: *mut u32,
             out_handle: *mut *mut c_void,
         ) -> c_int;
+        fn cspa_mac_start_coreaudio_tap(handle: *mut c_void) -> c_int;
         fn cspa_mac_update_coreaudio_tap_processes(
             handle: *mut c_void,
             process_objects: *const u32,
@@ -143,6 +176,24 @@ mod imp {
         ) -> c_int;
         fn cspa_mac_close_coreaudio_input(handle: *mut c_void) -> c_int;
         #[cfg(feature = "native-tests")]
+        fn cspa_mac_query_device_buffer_frame_size(
+            device_uid: *const c_char,
+            out_frames: *mut u32,
+            out_min_frames: *mut u32,
+            out_max_frames: *mut u32,
+        ) -> c_int;
+        #[cfg(feature = "native-tests")]
+        fn cspa_mac_test_sck_delegate_uaf_race(
+            callback: CspaAudioPacketCallback,
+            user_data: *mut c_void,
+            release_user_data: CspaReleaseUserDataFn,
+            late_delay_ms: u32,
+        ) -> c_int;
+        #[cfg(feature = "native-tests")]
+        fn cspa_mac_test_sck_shareable_fetch_count() -> u64;
+        #[cfg(feature = "native-tests")]
+        fn cspa_mac_test_reset_sck_shareable_cache();
+        #[cfg(feature = "native-tests")]
         fn cspa_mac_create_test_virtual_mic(
             target_pid: u32,
             mono: c_int,
@@ -156,6 +207,7 @@ mod imp {
             exclude_current_process: c_int,
             callback: CspaAudioPacketCallback,
             user_data: *mut c_void,
+            release_user_data: CspaReleaseUserDataFn,
             out_rate_hz: *mut u32,
             out_channels: *mut u32,
             out_handle: *mut *mut c_void,
@@ -256,6 +308,91 @@ mod imp {
         } else {
             None
         }
+    }
+
+    pub fn copy_default_device_uid(is_input: bool) -> Option<String> {
+        let mut uid_buf = [0 as c_char; 256];
+        // SAFETY: `uid_buf` has 256 writable bytes and is NUL-terminated on success.
+        let rc = unsafe {
+            cspa_mac_copy_default_device_uid(i32::from(is_input), uid_buf.as_mut_ptr(), 256)
+        };
+        if rc == 0 {
+            // SAFETY: `uid_buf` is NUL-terminated by `cspa_mac_copy_default_device_uid`.
+            let uid = unsafe {
+                CStr::from_ptr(uid_buf.as_ptr())
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            (!uid.is_empty()).then_some(uid)
+        } else {
+            None
+        }
+    }
+
+    pub fn has_public_audio_device(is_input: bool) -> Result<(), CapabilityError> {
+        // SAFETY: queries default or public Core Audio HAL device presence without side effects.
+        if unsafe { cspa_mac_has_public_audio_device(i32::from(is_input)) } != 0 {
+            Ok(())
+        } else {
+            Err(CapabilityError::DeviceUnavailable)
+        }
+    }
+
+    pub fn validate_asbd_fields(
+        format_id: u32,
+        format_flags: u32,
+        bits_per_channel: u32,
+        sample_rate: f64,
+        channels_per_frame: u32,
+        bytes_per_frame: u32,
+    ) -> Result<(u32, u32), CapabilityError> {
+        let mut rate_hz = 0u32;
+        let mut channels = 0u32;
+        // SAFETY: passes valid writable pointers to side-effect-free ASBD validator.
+        let rc = unsafe {
+            cspa_mac_validate_asbd_fields(
+                format_id,
+                format_flags,
+                bits_per_channel,
+                sample_rate,
+                channels_per_frame,
+                bytes_per_frame,
+                &mut rate_hz,
+                &mut channels,
+            )
+        };
+        if rc == 0 {
+            Ok((rate_hz, channels))
+        } else {
+            Err(CapabilityError::UnsupportedFormat)
+        }
+    }
+
+    pub fn cmtime_value_timescale_to_ns(value: i64, timescale: i32, flags: u32) -> u64 {
+        // SAFETY: pure integer conversion helper over `CMTime` fields.
+        unsafe { cspa_mac_cmtime_value_timescale_to_ns(value, timescale, flags) }
+    }
+
+    pub fn list_coreaudio_process_pids() -> Result<Vec<(u32, u32)>, CapabilityError> {
+        let mut buf = [CspaMacProcessObjectLite {
+            object_id: 0,
+            pid: 0,
+        }; 512];
+        let mut count = 0u32;
+        // SAFETY: `buf` has capacity for 512 `CspaMacProcessObjectLite` records.
+        let rc = unsafe { cspa_mac_list_process_pids(buf.as_mut_ptr(), 512, &mut count) };
+        if rc == -13 {
+            crate::permissions::record_system_audio_tap_denied();
+            return Err(CapabilityError::PermissionDenied);
+        }
+        if rc != 0 {
+            return Err(CapabilityError::ServerUnavailable);
+        }
+        Ok(buf
+            .iter()
+            .take(count as usize)
+            .map(|item| (item.object_id, item.pid))
+            .collect())
     }
 
     pub fn list_coreaudio_process_objects()
@@ -486,6 +623,7 @@ mod imp {
         raw: *mut c_void,
         pub rate_hz: u32,
         pub channels: u32,
+        pub buffer_frames: u32,
     }
 
     // SAFETY: `NativeCoreAudioTapHandle` owns a synchronized Objective-C/CoreAudio session handle.
@@ -493,7 +631,7 @@ mod imp {
     unsafe impl Sync for NativeCoreAudioTapHandle {}
 
     impl NativeCoreAudioTapHandle {
-        pub fn open(
+        pub fn prepare(
             process_objects: &[u32],
             is_process_tap: bool,
             device_uid: Option<&str>,
@@ -505,10 +643,11 @@ mod imp {
             let uid_ptr = uid_cstr.as_ref().map_or(std::ptr::null(), |c| c.as_ptr());
             let mut rate_hz = 48_000u32;
             let mut channels = 2u32;
+            let mut buffer_frames = 0u32;
             let mut raw: *mut c_void = std::ptr::null_mut();
-            // SAFETY: `process_objects` and `uid_ptr` are valid during `cspa_mac_open_coreaudio_tap`.
+            // SAFETY: `process_objects` and `uid_ptr` are valid during `cspa_mac_prepare_coreaudio_tap`.
             let rc = unsafe {
-                cspa_mac_open_coreaudio_tap(
+                cspa_mac_prepare_coreaudio_tap(
                     if process_objects.is_empty() {
                         std::ptr::null()
                     } else {
@@ -522,19 +661,43 @@ mod imp {
                     user_data,
                     &mut rate_hz,
                     &mut channels,
+                    &mut buffer_frames,
                     &mut raw,
                 )
             };
             match rc {
-                0 if !raw.is_null() => Ok(Self {
-                    raw,
-                    rate_hz,
-                    channels,
-                }),
+                0 if !raw.is_null() => {
+                    if !is_process_tap || !process_objects.is_empty() {
+                        crate::permissions::record_system_audio_tap_verified_granted();
+                    }
+                    Ok(Self {
+                        raw,
+                        rate_hz,
+                        channels,
+                        buffer_frames,
+                    })
+                }
                 -10 => Err(CapabilityError::InvalidTarget),
                 -11 => Err(CapabilityError::DeviceUnavailable),
-                -13 => Err(CapabilityError::PermissionDenied),
+                -13 => {
+                    crate::permissions::record_system_audio_tap_denied();
+                    Err(CapabilityError::PermissionDenied)
+                }
+                -14 => Err(CapabilityError::UnsupportedFormat),
                 _ => Err(CapabilityError::ServerUnavailable),
+            }
+        }
+
+        pub fn start(&mut self) -> Result<(), CapabilityError> {
+            if self.raw.is_null() {
+                return Err(CapabilityError::ServerUnavailable);
+            }
+            // SAFETY: `self.raw` is a prepared tap session whose callback context is already wired.
+            let rc = unsafe { cspa_mac_start_coreaudio_tap(self.raw) };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(CapabilityError::ServerUnavailable)
             }
         }
 
@@ -555,9 +718,14 @@ mod imp {
                 )
             };
             if rc == 0 {
-                crate::permissions::record_system_audio_tap_verified_granted();
+                // Only record `Granted` when a non-empty `CATapDescription` was actually written
+                // to `coreaudiod`; an empty process list returns `0` without touching TCC.
+                if !process_objects.is_empty() {
+                    crate::permissions::record_system_audio_tap_verified_granted();
+                }
                 Ok(())
             } else if rc == -13 {
+                crate::permissions::record_system_audio_tap_denied();
                 Err(CapabilityError::PermissionDenied)
             } else {
                 Err(CapabilityError::ServerUnavailable)
@@ -642,6 +810,7 @@ mod imp {
                 -10 => Err(CapabilityError::InvalidTarget),
                 -11 => Err(CapabilityError::DeviceUnavailable),
                 -12 | -13 => Err(CapabilityError::PermissionDenied),
+                -14 => Err(CapabilityError::UnsupportedFormat),
                 _ => Err(CapabilityError::ServerUnavailable),
             }
         }
@@ -661,6 +830,54 @@ mod imp {
         fn drop(&mut self) {
             self.close();
         }
+    }
+
+    #[cfg(feature = "native-tests")]
+    pub fn query_device_buffer_frame_size(device_uid: &str) -> Option<(u32, u32, u32)> {
+        let uid_c = CString::new(device_uid).ok()?;
+        let mut frames = 0u32;
+        let mut min_f = 0u32;
+        let mut max_f = 0u32;
+        // SAFETY: passes NUL-terminated `uid_c` and valid output pointers.
+        let rc = unsafe {
+            cspa_mac_query_device_buffer_frame_size(
+                uid_c.as_ptr(),
+                &mut frames,
+                &mut min_f,
+                &mut max_f,
+            )
+        };
+        (rc == 0 && frames > 0).then_some((frames, min_f, max_f))
+    }
+
+    #[cfg(feature = "native-tests")]
+    pub fn test_sck_delegate_uaf_race(
+        callback: CspaAudioPacketCallback,
+        user_data: *mut c_void,
+        release_user_data: CspaReleaseUserDataFn,
+        late_delay_ms: u32,
+    ) -> i32 {
+        // SAFETY: exercises `CspaSckOutputDelegate` disarm + serial queue drain + context release.
+        unsafe {
+            cspa_mac_test_sck_delegate_uaf_race(
+                callback,
+                user_data,
+                release_user_data,
+                late_delay_ms,
+            )
+        }
+    }
+
+    #[cfg(feature = "native-tests")]
+    pub fn test_sck_shareable_fetch_count() -> u64 {
+        // SAFETY: reads mutex-guarded ScreenCaptureKit shareable-content fetch counter.
+        unsafe { cspa_mac_test_sck_shareable_fetch_count() }
+    }
+
+    #[cfg(feature = "native-tests")]
+    pub fn test_reset_sck_shareable_cache() {
+        // SAFETY: clears mutex-guarded ScreenCaptureKit shareable-content snapshot cache and counter.
+        unsafe { cspa_mac_test_reset_sck_shareable_cache() }
     }
 
     #[cfg(feature = "native-tests")]
@@ -733,20 +950,28 @@ mod imp {
             exclude_current_process: bool,
             callback: CspaAudioPacketCallback,
             user_data: *mut c_void,
+            release_user_data: CspaReleaseUserDataFn,
         ) -> Result<Self, CapabilityError> {
             if !sck_preflight_granted() {
+                if !user_data.is_null()
+                    && let Some(rel) = release_user_data
+                {
+                    // SAFETY: releases caller-transferred `user_data` ownership on early preflight rejection.
+                    unsafe { rel(user_data) };
+                }
                 return Err(CapabilityError::PermissionDenied);
             }
             let mut rate_hz = 48_000u32;
             let mut channels = 2u32;
             let mut raw: *mut c_void = std::ptr::null_mut();
-            // SAFETY: starts audio-only SCStream for `target_pid`.
+            // SAFETY: starts audio-only SCStream for `target_pid`, transferring `user_data` cleanup to `release_user_data`.
             let rc = unsafe {
                 cspa_mac_open_sck_app_stream(
                     target_pid,
                     i32::from(exclude_current_process),
                     callback,
                     user_data,
+                    release_user_data,
                     &mut rate_hz,
                     &mut channels,
                     &mut raw,

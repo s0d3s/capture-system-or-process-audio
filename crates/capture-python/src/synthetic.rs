@@ -253,6 +253,37 @@ impl SyntheticSegmentedManager {
         }
     }
 
+    #[cfg(test)]
+    pub fn from_single_stream_for_test(
+        stream: ReadStream,
+        format: Arc<Format>,
+        reservation: StorageReservation,
+    ) -> Self {
+        let mut segments = VecDeque::with_capacity(1);
+        segments.push_back(SyntheticSegment {
+            session_id: 1,
+            segment_id: 1,
+            boundary_before: None,
+            stream,
+            format,
+            _reservation: reservation,
+        });
+        Self {
+            inner: Mutex::new(SyntheticSegmentedInner {
+                segments,
+                pending_boundary: None,
+                current_session: 1,
+                current_segment: 1,
+                waiting_forever: false,
+                terminal_failure: None,
+            }),
+            ready: ReadySignal::new(),
+            stopped: AtomicBool::new(false),
+            aborted: AtomicBool::new(false),
+            simulate_cleanup_timeout: AtomicBool::new(false),
+        }
+    }
+
     fn empty_result(reason: PartialReason) -> ReadResult {
         ReadResult {
             frames: 0,

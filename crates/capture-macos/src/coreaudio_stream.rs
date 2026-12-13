@@ -17,7 +17,7 @@ use crate::core::{
     },
     traits::{AudioStreamBackend, CapabilityError, TimingRequirement, TopologyControllerBackend},
 };
-use crate::discovery::collect_live_coreaudio_process_objects;
+use crate::discovery::collect_targeted_coreaudio_process_objects;
 use crate::proc_info::pid_belongs_to_target;
 use std::collections::BTreeSet;
 use std::sync::{
@@ -31,6 +31,45 @@ pub(crate) const POOL_SLOTS: usize = 8;
 pub(crate) const QUEUE_SLOTS: usize = 4;
 pub(crate) const MAX_FRAMES_PER_SLOT: usize = 4096;
 pub(crate) const SESSION_METADATA_BYTES: usize = 16_384;
+pub(crate) const MAX_MACOS_NATIVE_CHANNELS: u32 = 32;
+pub(crate) const MIN_MACOS_SAMPLE_RATE_HZ: u32 = 8_000;
+pub(crate) const MAX_MACOS_SAMPLE_RATE_HZ: u32 = 384_000;
+
+/// Validate native macOS float32 LPCM `(rate_hz, channels)` without clamping.
+pub fn validate_macos_native_f32_format(
+    rate_hz: u32,
+    channels: u32,
+) -> Result<Arc<Format>, CapabilityError> {
+    if !(1..=MAX_MACOS_NATIVE_CHANNELS).contains(&channels)
+        || !(MIN_MACOS_SAMPLE_RATE_HZ..=MAX_MACOS_SAMPLE_RATE_HZ).contains(&rate_hz)
+    {
+        return Err(CapabilityError::UnsupportedFormat);
+    }
+    let ch_u16 = u16::try_from(channels).map_err(|_| CapabilityError::UnsupportedFormat)?;
+    let layout = match ch_u16 {
+        1 => Layout::Known(Arc::from([Channel::Mono])),
+        2 => Layout::Known(Arc::from([Channel::FrontLeft, Channel::FrontRight])),
+        _ => Layout::Unknown,
+    };
+    Format::new(SampleType::F32, ByteOrder::Little, rate_hz, ch_u16, layout)
+        .map(Arc::new)
+        .map_err(|_| CapabilityError::UnsupportedFormat)
+}
+
+/// Advance packet timestamps monotonically across `> MAX_FRAMES_PER_SLOT` sub-chunks.
+#[inline]
+pub fn advance_split_chunk_timestamp_ns(
+    base_timestamp_ns: Option<u64>,
+    frame_offset: usize,
+    rate_hz: u32,
+) -> Option<u64> {
+    let base = base_timestamp_ns?;
+    if frame_offset == 0 {
+        return Some(base);
+    }
+    let delta_ns = ((frame_offset as u128) * 1_000_000_000u128) / u128::from(rate_hz.max(1));
+    Some(base.saturating_add(delta_ns.min(u128::from(u64::MAX)) as u64))
+}
 
 /// Pack planar or interleaved samples into interleaved bytes without heap allocation.
 pub fn pack_planar_or_interleaved_f32_into_bytes(
@@ -294,12 +333,33 @@ impl Drop for PlatformTopologyController {
     }
 }
 
+fn collect_target_roots_and_scope(
+    targets: &[CaptureTarget],
+) -> Result<(Vec<u32>, bool), CapabilityError> {
+    let mut roots = Vec::with_capacity(targets.len());
+    let mut include_tree = false;
+    for target in targets {
+        if !matches!(target.kind(), TargetKind::Process | TargetKind::Application) {
+            continue;
+        }
+        let root_id = target
+            .process_identity()
+            .ok_or(CapabilityError::InvalidTarget)?;
+        roots.push(root_id.pid);
+        if target.scope() != ProcessScope::Exact {
+            include_tree = true;
+        }
+    }
+    Ok((roots, include_tree))
+}
+
 /// Resolve live Core Audio process objects for the targets and register them in the topology.
 pub fn reconcile_target_audio_objects(
     targets: &[CaptureTarget],
     topology: &mut NativeTreeMixTopology,
 ) -> Result<Vec<u32>, CapabilityError> {
-    let (proc_table, live_objs) = collect_live_coreaudio_process_objects()?;
+    let (roots, include_tree) = collect_target_roots_and_scope(targets)?;
+    let (proc_table, live_objs) = collect_targeted_coreaudio_process_objects(&roots, include_tree)?;
     let mut unique_objs = BTreeSet::new();
     for (target_idx, target) in targets.iter().enumerate() {
         if !matches!(target.kind(), TargetKind::Process | TargetKind::Application) {
@@ -311,11 +371,11 @@ pub fn reconcile_target_audio_objects(
         let exact_only = target.scope() == ProcessScope::Exact;
         let _ = pid_belongs_to_target(&proc_table, root_id, true, root_id.pid)?;
 
-        for obj in &live_objs {
-            if pid_belongs_to_target(&proc_table, root_id, exact_only, obj.pid)? {
-                let key = format!("ca-obj-{}", obj.object_id);
+        for &(object_id, obj_pid, _start_us) in &live_objs {
+            if pid_belongs_to_target(&proc_table, root_id, exact_only, obj_pid)? {
+                let key = format!("ca-obj-{object_id}");
                 let _ = topology.attach_source(target_idx, key);
-                unique_objs.insert(obj.object_id);
+                unique_objs.insert(object_id);
             }
         }
         #[cfg(target_os = "macos")]
@@ -334,7 +394,19 @@ fn reconcile_runtime_target_audio_objects(
     targets: &[CaptureTarget],
     topology: &mut NativeTreeMixTopology,
 ) -> Result<(Vec<u32>, bool), CapabilityError> {
-    let (proc_table, live_objs) = collect_live_coreaudio_process_objects()?;
+    let mut roots = Vec::with_capacity(targets.len());
+    let mut include_tree = false;
+    for target in targets {
+        if matches!(target.kind(), TargetKind::Process | TargetKind::Application)
+            && let Some(root_id) = target.process_identity()
+        {
+            roots.push(root_id.pid);
+            if target.scope() != ProcessScope::Exact {
+                include_tree = true;
+            }
+        }
+    }
+    let (proc_table, live_objs) = collect_targeted_coreaudio_process_objects(&roots, include_tree)?;
     let mut unique_objs = BTreeSet::new();
     let mut has_target = false;
     let mut all_stop_roots_exited = true;
@@ -357,11 +429,11 @@ fn reconcile_runtime_target_audio_objects(
             continue;
         }
         let exact_only = target.scope() == ProcessScope::Exact;
-        for obj in &live_objs {
-            if pid_belongs_to_target(&proc_table, root_id, exact_only, obj.pid) == Ok(true) {
-                let key = format!("ca-obj-{}", obj.object_id);
+        for &(object_id, obj_pid, _start_us) in &live_objs {
+            if pid_belongs_to_target(&proc_table, root_id, exact_only, obj_pid) == Ok(true) {
+                let key = format!("ca-obj-{object_id}");
                 let _ = topology.attach_source(target_idx, key);
-                unique_objs.insert(obj.object_id);
+                unique_objs.insert(object_id);
             }
         }
         #[cfg(target_os = "macos")]
@@ -389,6 +461,8 @@ fn reconcile_runtime_target_audio_objects(
 
 pub struct CoreAudioTapStream {
     format: Arc<Format>,
+    #[cfg_attr(not(any(test, feature = "native-tests")), allow(dead_code))]
+    applied_buffer_frames: u32,
     trace: Option<Arc<Trace>>,
     reads: ReadStream,
     control: ControlHandle,
@@ -407,6 +481,11 @@ pub struct CoreAudioTapStream {
 }
 
 impl CoreAudioTapStream {
+    #[cfg(any(test, feature = "native-tests"))]
+    pub fn applied_buffer_frames(&self) -> u32 {
+        self.applied_buffer_frames
+    }
+
     #[inline]
     pub(crate) fn ready_signal(&self) -> &Arc<ReadySignal> {
         &self.ready
@@ -616,6 +695,7 @@ impl CoreAudioTapStream {
 
         Ok(Self {
             format,
+            applied_buffer_frames: 480,
             trace: None,
             reads: ReadStream::new(reader),
             control,
@@ -724,9 +804,19 @@ impl AudioStreamBackend for CoreAudioTapStream {
         if let Some(ref mon) = self.exit_monitor {
             mon.wake();
         }
-        let _ = self.lifecycle.wait(timeout);
+        let _ = lifecycle_wait_helper(&self.lifecycle, timeout);
         self.resources_done()
     }
+
+    #[inline]
+    fn arm(&self) {
+        self.arm();
+    }
+}
+
+#[inline]
+fn lifecycle_wait_helper(lifecycle: &WorkerLifecycle, timeout: Duration) -> bool {
+    lifecycle.wait(timeout)
 }
 
 impl Drop for CoreAudioTapStream {
@@ -886,6 +976,11 @@ impl AudioStreamBackend for CoreAudioInputStream {
         let _ = self.lifecycle.wait(timeout);
         self.resources_done()
     }
+
+    #[inline]
+    fn arm(&self) {
+        self.arm();
+    }
 }
 
 impl Drop for CoreAudioInputStream {
@@ -902,16 +997,20 @@ mod imp {
     use crate::proc_info::inspect_bsd_process;
     use std::ffi::{c_float, c_void};
 
+    struct TapCallbackSlot {
+        producer: Producer,
+        scratch: Vec<u8>,
+        clock_domain: u64,
+    }
+
     pub struct CallbackCtx {
         pub armed: Arc<AtomicBool>,
-        pub clock_domain: u64,
-        pub producer: Mutex<Producer>,
+        slot: Mutex<Option<TapCallbackSlot>>,
         pub policy: Overflow,
         pub ready: Arc<ReadySignal>,
         pub sequence: AtomicU64,
         pub segment: AtomicU64,
         pub frame_cursor: AtomicU64,
-        pub scratch: Mutex<Vec<u8>>,
     }
 
     pub unsafe extern "C" fn on_coreaudio_packet(
@@ -923,8 +1022,9 @@ mod imp {
         timestamp_ns: u64,
         timestamp_valid: u32,
     ) {
-        // SAFETY: `user_data` points to `CallbackCtx` pinned for the tap's lifetime;
-        // `scratch` is preallocated (`MAX_FRAMES_PER_SLOT * stride` bytes), so 0 heap allocations occur.
+        // SAFETY: `user_data` points to `CallbackCtx` pinned on the worker until after
+        // `AudioDeviceDestroyIOProcID`; `try_lock()` avoids blocking on the RT audio thread, and
+        // `slot.scratch` is preallocated (`MAX_FRAMES_PER_SLOT * stride` bytes, `0` heap allocs).
         unsafe {
             if user_data.is_null()
                 || buffer_ptrs.is_null()
@@ -937,20 +1037,28 @@ mod imp {
             if !ctx.armed.load(SeqCst) {
                 return;
             }
-            let mut prod = ctx.producer.lock().unwrap_or_else(|e| e.into_inner());
-            let mut scratch = ctx.scratch.lock().unwrap_or_else(|e| e.into_inner());
-            let acquired = prod.trace().map(|_| Instant::now());
-            let total_chans = prod.pool().format().channels() as usize;
-            let bpf = prod.pool().format().bytes_per_frame();
-            let ts = (timestamp_valid != 0 && timestamp_ns > 0).then_some(timestamp_ns);
+            let Ok(mut guard) = ctx.slot.try_lock() else {
+                return;
+            };
+            let Some(ref mut inner) = *guard else {
+                return;
+            };
+            let acquired = inner.producer.trace().map(|_| Instant::now());
+            let fmt = inner.producer.pool().format();
+            let total_chans = fmt.channels() as usize;
+            let rate_hz = fmt.rate();
+            let bpf = fmt.bytes_per_frame();
+            let base_ts = (timestamp_valid != 0 && timestamp_ns > 0).then_some(timestamp_ns);
+            let clock_domain = inner.clock_domain;
 
-            let nbufs = (num_buffers as usize).min(8);
+            let nbufs = (num_buffers as usize).min(MAX_MACOS_NATIVE_CHANNELS as usize);
             let mut rem = frames as usize;
             let mut frame_off = 0usize;
             while rem > 0 {
                 let chunk_frames = rem.min(MAX_FRAMES_PER_SLOT);
                 let chunk_bytes = chunk_frames * bpf;
-                let mut planes: [(&[f32], usize); 8] = [(&[], 0); 8];
+                let mut planes: [(&[f32], usize); MAX_MACOS_NATIVE_CHANNELS as usize] =
+                    [(&[], 0); MAX_MACOS_NATIVE_CHANNELS as usize];
                 for (i, slot) in planes.iter_mut().enumerate().take(nbufs) {
                     let ptr = *buffer_ptrs.add(i);
                     let ch = (*buffer_channels.add(i)) as usize;
@@ -965,21 +1073,22 @@ mod imp {
                     &planes[..nbufs],
                     chunk_frames,
                     total_chans,
-                    &mut scratch[..chunk_bytes],
+                    &mut inner.scratch[..chunk_bytes],
                 )
                 .is_ok()
                 {
+                    let chunk_ts = advance_split_chunk_timestamp_ns(base_ts, frame_off, rate_hz);
                     let mut seq = ctx.sequence.load(SeqCst);
                     let mut seg = ctx.segment.load(SeqCst);
                     let mut cur = ctx.frame_cursor.load(SeqCst);
                     publish_macos_packet(
-                        &mut prod,
-                        &scratch[..chunk_bytes],
+                        &mut inner.producer,
+                        &inner.scratch[..chunk_bytes],
                         false,
                         false,
                         chunk_frames,
-                        ts,
-                        ctx.clock_domain,
+                        chunk_ts,
+                        clock_domain,
                         &mut seq,
                         &mut seg,
                         &mut cur,
@@ -1023,7 +1132,7 @@ mod imp {
         timestamp_valid: u32,
     ) {
         // SAFETY: `user_data` points to `InputCallbackCtx` pinned across the HAL IOProc lifetime;
-        // while `armed == false`, returns immediately without locking; once armed, `slot` is preallocated (`0` heap allocs).
+        // `try_lock()` avoids blocking on the RT audio thread, and `slot` is preallocated (`0` heap allocs).
         unsafe {
             if user_data.is_null()
                 || buffer_ptrs.is_null()
@@ -1036,23 +1145,28 @@ mod imp {
             if !ctx.armed.load(SeqCst) {
                 return;
             }
-            let mut guard = ctx.slot.lock().unwrap_or_else(|e| e.into_inner());
+            let Ok(mut guard) = ctx.slot.try_lock() else {
+                return;
+            };
             let Some(ref mut inner) = *guard else {
                 return;
             };
             let acquired = inner.producer.trace().map(|_| Instant::now());
-            let total_chans = inner.producer.pool().format().channels() as usize;
-            let bpf = inner.producer.pool().format().bytes_per_frame();
-            let ts = (timestamp_valid != 0 && timestamp_ns > 0).then_some(timestamp_ns);
+            let fmt = inner.producer.pool().format();
+            let total_chans = fmt.channels() as usize;
+            let rate_hz = fmt.rate();
+            let bpf = fmt.bytes_per_frame();
+            let base_ts = (timestamp_valid != 0 && timestamp_ns > 0).then_some(timestamp_ns);
             let clock_domain = inner.clock_domain;
 
-            let nbufs = (num_buffers as usize).min(8);
+            let nbufs = (num_buffers as usize).min(MAX_MACOS_NATIVE_CHANNELS as usize);
             let mut rem = frames as usize;
             let mut frame_off = 0usize;
             while rem > 0 {
                 let chunk_frames = rem.min(MAX_FRAMES_PER_SLOT);
                 let chunk_bytes = chunk_frames * bpf;
-                let mut planes: [(&[f32], usize); 8] = [(&[], 0); 8];
+                let mut planes: [(&[f32], usize); MAX_MACOS_NATIVE_CHANNELS as usize] =
+                    [(&[], 0); MAX_MACOS_NATIVE_CHANNELS as usize];
                 for (i, slot) in planes.iter_mut().enumerate().take(nbufs) {
                     let ptr = *buffer_ptrs.add(i);
                     let ch = (*buffer_channels.add(i)) as usize;
@@ -1071,6 +1185,7 @@ mod imp {
                 )
                 .is_ok()
                 {
+                    let chunk_ts = advance_split_chunk_timestamp_ns(base_ts, frame_off, rate_hz);
                     let mut seq = ctx.sequence.load(SeqCst);
                     let mut seg = ctx.segment.load(SeqCst);
                     let mut cur = ctx.frame_cursor.load(SeqCst);
@@ -1080,7 +1195,7 @@ mod imp {
                         false,
                         false,
                         chunk_frames,
-                        ts,
+                        chunk_ts,
                         clock_domain,
                         &mut seq,
                         &mut seg,
@@ -1114,47 +1229,6 @@ mod imp {
         if timing == TimingRequirement::Precise {
             return Err(CapabilityError::PreciseTimingUnqualified);
         }
-        let format = Arc::new(
-            Format::new(
-                SampleType::F32,
-                ByteOrder::Little,
-                48_000,
-                2,
-                Layout::Known(Arc::from([Channel::FrontLeft, Channel::FrontRight])),
-            )
-            .map_err(|_| CapabilityError::InvalidTarget)?,
-        );
-        let stride = format.bytes_per_frame();
-        let limits = StorageLimits::new(
-            POOL_SLOTS,
-            MAX_FRAMES_PER_SLOT,
-            stride,
-            POOL_SLOTS * MAX_FRAMES_PER_SLOT * stride,
-        )
-        .map_err(|_| CapabilityError::CapacityExceeded)?;
-        let trace = if observed {
-            Some(Arc::new(Trace::new_compact()))
-        } else {
-            None
-        };
-        let metadata_bytes = trace.as_ref().map_or(6024usize, |t| {
-            6024usize
-                .saturating_add(t.storage_bytes())
-                .min(SESSION_METADATA_BYTES)
-        });
-        let reservation = budget
-            .reserve(limits, metadata_bytes)
-            .map_err(|_| CapabilityError::CapacityExceeded)?;
-        let retained_reservation = reservation.retain();
-        let pool = Pool::new_reserved(limits, MAX_FRAMES_PER_SLOT, format.clone(), reservation)
-            .map_err(|_| CapabilityError::CapacityExceeded)?;
-        let (producer, reader) = if let Some(ref tr) = trace {
-            ordering::channel_observed(pool, QUEUE_SLOTS, tr.clone())
-        } else {
-            ordering::channel(pool, QUEUE_SLOTS)
-        }
-        .map_err(|_| CapabilityError::CapacityExceeded)?;
-
         let armed = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let (spawner, exit_guard) = WorkerLifecycle::prepare(stop.clone());
@@ -1175,24 +1249,32 @@ mod imp {
         let root_worker = shared_root.clone();
         let tap_slot_worker = tap_slot.clone();
         let exit_mon_worker = exit_monitor.clone();
-        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), CapabilityError>>(1);
+        let budget_clone = budget.clone();
+
+        type TapInitPayload = (
+            Arc<Format>,
+            u32,
+            Option<Arc<Trace>>,
+            ordering::Reader,
+            StorageReservation,
+        );
+        let (init_tx, init_rx) =
+            std::sync::mpsc::sync_channel::<Result<TapInitPayload, CapabilityError>>(1);
 
         let worker = thread::spawn(move || {
             let _exit_guard = exit_guard;
             let cb_ctx = Box::new(CallbackCtx {
                 armed: armed_worker,
-                clock_domain: 1,
-                producer: Mutex::new(producer),
+                slot: Mutex::new(None),
                 policy: overflow,
                 ready: ready_worker.clone(),
                 sequence: AtomicU64::new(0),
                 segment: AtomicU64::new(1),
                 frame_cursor: AtomicU64::new(0),
-                scratch: Mutex::new(vec![0u8; MAX_FRAMES_PER_SLOT * stride]),
             });
             let cb_ptr: *mut c_void = (&*cb_ctx as *const CallbackCtx as *mut CallbackCtx).cast();
 
-            let handle = match NativeCoreAudioTapHandle::open(
+            let mut handle = match NativeCoreAudioTapHandle::prepare(
                 &process_objects,
                 is_process_tap,
                 device_uid.as_deref(),
@@ -1206,19 +1288,101 @@ mod imp {
                     return;
                 }
             };
-            *tap_slot_worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
-            let _ = init_tx.send(Ok(()));
 
-            while !stop_worker.load(SeqCst) {
-                let stopping = cb_ctx
-                    .producer
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .control_handle()
-                    .stopping();
-                if stopping {
-                    break;
+            let format = match validate_macos_native_f32_format(handle.rate_hz, handle.channels) {
+                Ok(f) => f,
+                Err(err) => {
+                    handle.close();
+                    let _ = init_tx.send(Err(err));
+                    return;
                 }
+            };
+            let stride = format.bytes_per_frame();
+            let limits = match StorageLimits::new(
+                POOL_SLOTS,
+                MAX_FRAMES_PER_SLOT,
+                stride,
+                POOL_SLOTS * MAX_FRAMES_PER_SLOT * stride,
+            ) {
+                Ok(l) => l,
+                Err(_) => {
+                    handle.close();
+                    let _ = init_tx.send(Err(CapabilityError::CapacityExceeded));
+                    return;
+                }
+            };
+            let trace = if observed {
+                Some(Arc::new(Trace::new_compact()))
+            } else {
+                None
+            };
+            let metadata_bytes = trace.as_ref().map_or(6024usize, |t| {
+                6024usize
+                    .saturating_add(t.storage_bytes())
+                    .min(SESSION_METADATA_BYTES)
+            });
+            let reservation = match budget_clone.reserve(limits, metadata_bytes) {
+                Ok(r) => r,
+                Err(_) => {
+                    handle.close();
+                    let _ = init_tx.send(Err(CapabilityError::CapacityExceeded));
+                    return;
+                }
+            };
+            let retained_reservation = reservation.retain();
+            let pool = match Pool::new_reserved(
+                limits,
+                MAX_FRAMES_PER_SLOT,
+                format.clone(),
+                reservation,
+            ) {
+                Ok(p) => p,
+                Err(_) => {
+                    handle.close();
+                    let _ = init_tx.send(Err(CapabilityError::CapacityExceeded));
+                    return;
+                }
+            };
+            let (producer, reader) = match if let Some(ref tr) = trace {
+                ordering::channel_observed(pool, QUEUE_SLOTS, tr.clone())
+            } else {
+                ordering::channel(pool, QUEUE_SLOTS)
+            } {
+                Ok(pair) => pair,
+                Err(_) => {
+                    handle.close();
+                    let _ = init_tx.send(Err(CapabilityError::CapacityExceeded));
+                    return;
+                }
+            };
+
+            let applied_buffer_frames = handle.buffer_frames;
+            let control_for_worker = producer.control_handle();
+            // Wire `Pool`, `Producer`, and `scratch` into `cb_ctx.slot` BEFORE starting the
+            // aggregate IOProc so callback packet #0 can never race an empty slot.
+            *cb_ctx.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(TapCallbackSlot {
+                producer,
+                scratch: vec![0u8; MAX_FRAMES_PER_SLOT * stride],
+                clock_domain: 1,
+            });
+            if let Err(err) = handle.start() {
+                handle.close();
+                if let Some(ref mut slot) = *cb_ctx.slot.lock().unwrap_or_else(|e| e.into_inner()) {
+                    slot.producer.close();
+                }
+                let _ = init_tx.send(Err(err));
+                return;
+            }
+            *tap_slot_worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+            let _ = init_tx.send(Ok((
+                format,
+                applied_buffer_frames,
+                trace,
+                reader,
+                retained_reservation,
+            )));
+
+            while !stop_worker.load(SeqCst) && !control_for_worker.stopping() {
                 let current_root = *root_worker.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(root) = current_root {
                     match inspect_bsd_process(root.pid) {
@@ -1230,7 +1394,7 @@ mod imp {
                         }
                     }
                 }
-                if stop_worker.load(SeqCst) {
+                if stop_worker.load(SeqCst) || control_for_worker.stopping() {
                     break;
                 }
                 if let Some(ref mon) = exit_mon_worker {
@@ -1251,20 +1415,19 @@ mod imp {
                 h.close();
             }
             let _ = ended_worker.compare_exchange(0, 1, SeqCst, SeqCst);
-            cb_ctx
-                .producer
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .close();
+            if let Some(ref mut slot) = *cb_ctx.slot.lock().unwrap_or_else(|e| e.into_inner()) {
+                slot.producer.close();
+            }
             ready_worker.notify();
         });
 
         let lifecycle = spawner.bind(worker);
-        match init_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(())) => {
+        match init_rx.recv_timeout(Duration::from_secs(12)) {
+            Ok(Ok((format, applied_buffer_frames, trace, reader, retained_reservation))) => {
                 let control = reader.control_handle();
                 Ok(CoreAudioTapStream {
                     format,
+                    applied_buffer_frames,
                     trace,
                     reads: ReadStream::new(reader),
                     control,
@@ -1288,10 +1451,11 @@ mod imp {
                 Err(err)
             }
             Err(_) => {
+                stop.store(true, SeqCst);
                 if let Some(ref mon) = exit_monitor {
                     mon.wake();
                 }
-                let _ = lifecycle.wait(Duration::from_millis(500));
+                let _ = lifecycle.wait(Duration::from_secs(2));
                 Err(CapabilityError::ServerUnavailable)
             }
         }
@@ -1359,23 +1523,11 @@ mod imp {
                 }
             };
 
-            let ch_u16 = u16::try_from(handle.channels.clamp(1, 16)).unwrap_or(1);
-            let layout = match ch_u16 {
-                1 => Layout::Known(Arc::from([Channel::Mono])),
-                2 => Layout::Known(Arc::from([Channel::FrontLeft, Channel::FrontRight])),
-                _ => Layout::Unknown,
-            };
-            let format = match Format::new(
-                SampleType::F32,
-                ByteOrder::Little,
-                handle.rate_hz.max(8_000),
-                ch_u16,
-                layout,
-            ) {
-                Ok(f) => Arc::new(f),
-                Err(_) => {
+            let format = match validate_macos_native_f32_format(handle.rate_hz, handle.channels) {
+                Ok(f) => f,
+                Err(err) => {
                     handle.close();
-                    let _ = init_tx.send(Err(CapabilityError::InvalidTarget));
+                    let _ = init_tx.send(Err(err));
                     return;
                 }
             };
@@ -1469,7 +1621,7 @@ mod imp {
         });
 
         let lifecycle = spawner.bind(worker);
-        match init_rx.recv_timeout(Duration::from_secs(5)) {
+        match init_rx.recv_timeout(Duration::from_secs(12)) {
             Ok(Ok((format, device_uid, clock_domain, trace, reader, retained_reservation))) => {
                 let control = reader.control_handle();
                 Ok(CoreAudioInputStream {
@@ -1493,7 +1645,8 @@ mod imp {
                 Err(err)
             }
             Err(_) => {
-                let _ = lifecycle.wait(Duration::from_millis(500));
+                stop.store(true, SeqCst);
+                let _ = lifecycle.wait(Duration::from_secs(2));
                 Err(CapabilityError::ServerUnavailable)
             }
         }
@@ -1588,123 +1741,192 @@ pub fn open_coreaudio_input_point_with_auth_override(
     Err(CapabilityError::ServerUnavailable)
 }
 
-pub fn start_coreaudio_topology_controller(
-    targets: Vec<CaptureTarget>,
-    max_native_graph_links: usize,
-    stream: &CoreAudioTapStream,
-) -> Result<PlatformTopologyController, CapabilityError> {
-    let mut topo = NativeTreeMixTopology::new(max_native_graph_links.clamp(1, 256))
-        .map_err(|_| CapabilityError::CapacityExceeded)?;
-    let initial_objs = reconcile_target_audio_objects(&targets, &mut topo)?;
-    #[cfg(target_os = "macos")]
-    {
-        let _ = stream.update_tap_process_objects(&initial_objs);
-    }
-    let mut exit_cb = Some(stream.target_exit_drain_callback());
+#[cfg(target_os = "macos")]
+struct PreRegisteredTopologyListener {
+    listener: Option<crate::native_bridge::NativeDeviceListenerHandle>,
+    _ctx: Box<PreRegisteredListenerCtx>,
+}
 
-    let active_objects_count = Arc::new(AtomicU64::new(topo.active_link_count() as u64));
-    let update_count = Arc::new(AtomicU64::new(1));
-    let topology = Arc::new(Mutex::new(topo));
-    let shared_targets = Arc::new(Mutex::new(targets.clone()));
-    let dirty = Arc::new(AtomicBool::new(false));
-    let stop = Arc::new(AtomicBool::new(false));
-    let dirty_worker = dirty.clone();
-    let stop_worker = stop.clone();
-    let targets_worker = shared_targets.clone();
-    let topo_worker = topology.clone();
-    let active_worker = active_objects_count.clone();
-    let update_worker = update_count.clone();
-    #[cfg(target_os = "macos")]
-    let tap_handle_worker = stream.tap_handle.clone();
+#[cfg(target_os = "macos")]
+struct PreRegisteredListenerCtx {
+    dirty: Arc<AtomicBool>,
+    wake_thread: Arc<Mutex<Option<thread::Thread>>>,
+}
 
-    let worker = thread::spawn(move || {
-        #[cfg(target_os = "macos")]
-        let _listener_guard = {
-            struct ListenerCtx {
-                dirty: Arc<AtomicBool>,
-                wake: thread::Thread,
-            }
-            #[allow(unsafe_code)]
-            unsafe extern "C" fn on_prop_changed(user_data: *mut std::ffi::c_void) {
-                if !user_data.is_null() {
-                    // SAFETY: `user_data` points to `ListenerCtx` kept alive across `_listener`.
-                    let ctx = unsafe { &*(user_data as *const ListenerCtx) };
-                    ctx.dirty.store(true, SeqCst);
-                    ctx.wake.unpark();
-                }
-            }
-            let ctx = Box::new(ListenerCtx {
-                dirty: dirty_worker.clone(),
-                wake: thread::current(),
-            });
-            let ctx_ptr = &*ctx as *const ListenerCtx as *mut std::ffi::c_void;
-            let listener = crate::native_bridge::NativeDeviceListenerHandle::register(
-                on_prop_changed,
-                ctx_ptr,
-            );
-            (listener, ctx)
-        };
-
-        let mut last_objs = initial_objs;
-        while !stop_worker.load(SeqCst) {
-            if !dirty_worker.load(SeqCst) {
-                #[cfg(target_os = "macos")]
-                let has_listener = _listener_guard.0.is_some();
-                #[cfg(not(target_os = "macos"))]
-                let has_listener = false;
-                if last_objs.is_empty() && exit_cb.is_some() {
-                    thread::park_timeout(Duration::from_millis(50));
-                } else if has_listener {
-                    thread::park();
-                } else {
-                    thread::park_timeout(Duration::from_millis(500));
-                }
-            }
-            if stop_worker.load(SeqCst) {
-                break;
-            }
-            let _ = dirty_worker.swap(false, SeqCst);
-            let current_targets = targets_worker
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let mut guard = topo_worker.lock().unwrap_or_else(|e| e.into_inner());
-            if let Ok((objs, all_stop_exited)) =
-                reconcile_runtime_target_audio_objects(&current_targets, &mut guard)
-            {
-                active_worker.store(guard.active_link_count() as u64, SeqCst);
-                drop(guard);
-                if objs != last_objs {
-                    #[cfg(target_os = "macos")]
-                    if let Some(ref h) =
-                        *tap_handle_worker.lock().unwrap_or_else(|e| e.into_inner())
-                        && h.update_processes(&objs).is_ok()
-                    {
-                        update_worker.fetch_add(1, SeqCst);
-                    }
-                    #[cfg(not(target_os = "macos"))]
-                    update_worker.fetch_add(1, SeqCst);
-                    last_objs = objs;
-                }
-                if all_stop_exited {
-                    if let Some(cb) = exit_cb.take() {
-                        cb();
-                    }
-                    break;
+#[cfg(target_os = "macos")]
+impl PreRegisteredTopologyListener {
+    fn register(dirty: Arc<AtomicBool>, wake_thread: Arc<Mutex<Option<thread::Thread>>>) -> Self {
+        #[allow(unsafe_code)]
+        unsafe extern "C" fn on_prop_changed(user_data: *mut std::ffi::c_void) {
+            if !user_data.is_null() {
+                // SAFETY: `user_data` points to `PreRegisteredListenerCtx` kept alive across `listener`.
+                let ctx = unsafe { &*(user_data as *const PreRegisteredListenerCtx) };
+                ctx.dirty.store(true, SeqCst);
+                if let Some(ref th) = *ctx.wake_thread.lock().unwrap_or_else(|e| e.into_inner()) {
+                    th.unpark();
                 }
             }
         }
-    });
+        let ctx = Box::new(PreRegisteredListenerCtx { dirty, wake_thread });
+        let ctx_ptr = &*ctx as *const PreRegisteredListenerCtx as *mut std::ffi::c_void;
+        let listener =
+            crate::native_bridge::NativeDeviceListenerHandle::register(on_prop_changed, ctx_ptr);
+        Self {
+            listener,
+            _ctx: ctx,
+        }
+    }
 
-    Ok(PlatformTopologyController {
+    #[inline]
+    fn is_active(&self) -> bool {
+        self.listener.is_some()
+    }
+}
+
+/// Listener-gated pre-open Core Audio topology snapshot so `open()` executes a single
+/// process scan and skips post-start `kAudioTapPropertyDescription` rewrites unless a
+/// process/device notification arrived while opening the tap.
+pub struct PreparedCoreAudioTopology {
+    targets: Vec<CaptureTarget>,
+    topo: NativeTreeMixTopology,
+    initial_objs: Vec<u32>,
+    dirty: Arc<AtomicBool>,
+    #[cfg(target_os = "macos")]
+    wake_thread: Arc<Mutex<Option<thread::Thread>>>,
+    #[cfg(target_os = "macos")]
+    listener_guard: PreRegisteredTopologyListener,
+}
+
+impl PreparedCoreAudioTopology {
+    pub fn initial_objects(&self) -> &[u32] {
+        &self.initial_objs
+    }
+
+    pub fn start(self, stream: &CoreAudioTapStream) -> PlatformTopologyController {
+        let Self {
+            targets,
+            topo,
+            initial_objs,
+            dirty,
+            #[cfg(target_os = "macos")]
+            wake_thread,
+            #[cfg(target_os = "macos")]
+            listener_guard,
+        } = self;
+
+        let mut exit_cb = Some(stream.target_exit_drain_callback());
+        let active_objects_count = Arc::new(AtomicU64::new(topo.active_link_count() as u64));
+        let update_count = Arc::new(AtomicU64::new(1));
+        let topology = Arc::new(Mutex::new(topo));
+        let shared_targets = Arc::new(Mutex::new(targets.clone()));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let dirty_worker = dirty.clone();
+        let stop_worker = stop.clone();
+        let targets_worker = shared_targets.clone();
+        let topo_worker = topology.clone();
+        let active_worker = active_objects_count.clone();
+        let update_worker = update_count.clone();
+        #[cfg(target_os = "macos")]
+        let tap_handle_worker = stream.tap_handle.clone();
+
+        let worker = thread::spawn(move || {
+            #[cfg(target_os = "macos")]
+            let _listener_guard = listener_guard;
+            #[cfg(target_os = "macos")]
+            {
+                *wake_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(thread::current());
+            }
+
+            let mut last_objs = initial_objs;
+            while !stop_worker.load(SeqCst) {
+                if !dirty_worker.load(SeqCst) {
+                    #[cfg(target_os = "macos")]
+                    let has_listener = _listener_guard.is_active();
+                    #[cfg(not(target_os = "macos"))]
+                    let has_listener = false;
+                    if last_objs.is_empty() && exit_cb.is_some() {
+                        thread::park_timeout(Duration::from_millis(50));
+                    } else if has_listener {
+                        thread::park();
+                    } else {
+                        thread::park_timeout(Duration::from_millis(500));
+                    }
+                }
+                if stop_worker.load(SeqCst) {
+                    break;
+                }
+                let _ = dirty_worker.swap(false, SeqCst);
+                let current_targets = targets_worker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                let mut guard = topo_worker.lock().unwrap_or_else(|e| e.into_inner());
+                if let Ok((objs, all_stop_exited)) =
+                    reconcile_runtime_target_audio_objects(&current_targets, &mut guard)
+                {
+                    active_worker.store(guard.active_link_count() as u64, SeqCst);
+                    drop(guard);
+                    if objs != last_objs {
+                        #[cfg(target_os = "macos")]
+                        if let Some(ref h) =
+                            *tap_handle_worker.lock().unwrap_or_else(|e| e.into_inner())
+                            && h.update_processes(&objs).is_ok()
+                        {
+                            update_worker.fetch_add(1, SeqCst);
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        update_worker.fetch_add(1, SeqCst);
+                        last_objs = objs;
+                    }
+                    if all_stop_exited {
+                        if let Some(cb) = exit_cb.take() {
+                            cb();
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+
+        PlatformTopologyController {
+            targets,
+            shared_targets,
+            topology,
+            dirty,
+            stop,
+            worker: Mutex::new(Some(worker)),
+            active_objects_count,
+            update_count,
+        }
+    }
+}
+
+pub fn prepare_coreaudio_topology_open(
+    targets: Vec<CaptureTarget>,
+    max_native_graph_links: usize,
+) -> Result<PreparedCoreAudioTopology, CapabilityError> {
+    let mut topo = NativeTreeMixTopology::new(max_native_graph_links.clamp(1, 256))
+        .map_err(|_| CapabilityError::CapacityExceeded)?;
+    let dirty = Arc::new(AtomicBool::new(false));
+    #[cfg(target_os = "macos")]
+    let wake_thread = Arc::new(Mutex::new(None));
+    #[cfg(target_os = "macos")]
+    let listener_guard =
+        PreRegisteredTopologyListener::register(dirty.clone(), wake_thread.clone());
+    // Clear any spurious setup flag prior to the initial scan while keeping notifications that
+    // arrive *during* or *after* `reconcile_target_audio_objects` armed.
+    dirty.store(false, SeqCst);
+    let initial_objs = reconcile_target_audio_objects(&targets, &mut topo)?;
+    Ok(PreparedCoreAudioTopology {
         targets,
-        shared_targets,
-        topology,
+        topo,
+        initial_objs,
         dirty,
-        stop,
-        worker: Mutex::new(Some(worker)),
-        active_objects_count,
-        update_count,
+        #[cfg(target_os = "macos")]
+        wake_thread,
+        #[cfg(target_os = "macos")]
+        listener_guard,
     })
 }
 
@@ -1728,5 +1950,91 @@ mod tests {
             .map(|b| f32::from_le_bytes(*b))
             .collect();
         assert_eq!(samples, vec![0.25, -0.25, -0.5, 0.5, 0.0, 0.0, 1.0, -1.0]);
+    }
+
+    #[test]
+    fn native_format_validator_mono_multichannel_packing_and_split_timestamps() {
+        let mono_fmt = validate_macos_native_f32_format(48_000, 1).unwrap();
+        assert_eq!(mono_fmt.rate(), 48_000);
+        assert_eq!(mono_fmt.channels(), 1);
+        assert_eq!(
+            mono_fmt.layout(),
+            &Layout::Known(Arc::from([Channel::Mono]))
+        );
+
+        let stereo_44k = validate_macos_native_f32_format(44_100, 2).unwrap();
+        assert_eq!(stereo_44k.rate(), 44_100);
+        assert_eq!(stereo_44k.channels(), 2);
+
+        let surround_96k = validate_macos_native_f32_format(96_000, 6).unwrap();
+        assert_eq!(surround_96k.rate(), 96_000);
+        assert_eq!(surround_96k.channels(), 6);
+        assert_eq!(surround_96k.layout(), &Layout::Unknown);
+
+        let max_ch = validate_macos_native_f32_format(192_000, 32).unwrap();
+        assert_eq!(max_ch.channels(), 32);
+
+        // Zero silent clamping: out-of-range rates and channel counts reject explicitly.
+        for (bad_rate, bad_ch) in [(48_000, 0), (48_000, 33), (0, 2), (7_999, 2), (384_001, 2)] {
+            assert_eq!(
+                validate_macos_native_f32_format(bad_rate, bad_ch),
+                Err(CapabilityError::UnsupportedFormat)
+            );
+        }
+
+        // Mono and 6-channel planar packing succeed without hardcoding 2 channels.
+        let mono_src = [0.125_f32, -0.25_f32, f32::NEG_INFINITY, 0.75_f32];
+        let mut mono_dst = vec![0u8; 4 * 4];
+        assert_eq!(
+            pack_planar_or_interleaved_f32_into_bytes(&[(&mono_src, 1)], 4, 1, &mut mono_dst),
+            Ok(16)
+        );
+        let mono_out: Vec<f32> = mono_dst
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        assert_eq!(mono_out, vec![0.125, -0.25, 0.0, 0.75]);
+
+        let p0 = [1.0_f32, 2.0];
+        let p1 = [10.0_f32, 20.0];
+        let p2 = [100.0_f32, 200.0];
+        let p3 = [-1.0_f32, -2.0];
+        let p4 = [-10.0_f32, -20.0];
+        let p5 = [0.5_f32, -0.5];
+        let mut six_dst = vec![0u8; 2 * 6 * 4];
+        assert_eq!(
+            pack_planar_or_interleaved_f32_into_bytes(
+                &[(&p0, 1), (&p1, 1), (&p2, 1), (&p3, 1), (&p4, 1), (&p5, 1)],
+                2,
+                6,
+                &mut six_dst,
+            ),
+            Ok(48)
+        );
+        let six_out: Vec<f32> = six_dst
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect();
+        assert_eq!(
+            six_out,
+            vec![
+                1.0, 10.0, 100.0, -1.0, -10.0, 0.5, 2.0, 20.0, 200.0, -2.0, -20.0, -0.5
+            ]
+        );
+
+        // Split-packet timestamp progression (> 4096 frames) never duplicates chunk 0's timestamp.
+        let base_ns = Some(1_000_000_000u64);
+        let t0 = advance_split_chunk_timestamp_ns(base_ns, 0, 48_000).unwrap();
+        let t1 = advance_split_chunk_timestamp_ns(base_ns, 4096, 48_000).unwrap();
+        let t2 = advance_split_chunk_timestamp_ns(base_ns, 8192, 48_000).unwrap();
+        assert_eq!(t0, 1_000_000_000);
+        assert_eq!(t1, 1_085_333_333);
+        assert_eq!(t2, 1_170_666_666);
+        assert!(t0 < t1 && t1 < t2);
+        assert_eq!(advance_split_chunk_timestamp_ns(None, 4096, 48_000), None);
     }
 }

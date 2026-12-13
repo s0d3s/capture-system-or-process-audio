@@ -13,7 +13,10 @@ use crate::core::{
     schema::{BackendId, Backends, CaptureTarget, OnRootExit, PlatformOs, ProcessScope},
     traits::{CapabilityError, DefaultEndpointObserver, DiscoveryBackend},
 };
-use crate::proc_info::{BsdProcRecord, collect_bsd_proc_table, inspect_process_executable};
+use crate::proc_info::{
+    BsdProcRecord, collect_bsd_proc_table, collect_targeted_bsd_proc_map,
+    inspect_process_executable,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{
     Arc, Mutex, OnceLock,
@@ -83,6 +86,52 @@ pub fn collect_live_coreaudio_process_objects() -> Result<
 > {
     let proc_table = collect_bsd_proc_table()?;
     Ok((proc_table, Vec::new()))
+}
+
+pub type TargetedCoreAudioProcessSnapshot = (BTreeMap<u32, BsdProcRecord>, Vec<(u32, u32, u64)>);
+
+#[cfg(target_os = "macos")]
+pub fn collect_targeted_coreaudio_process_objects(
+    roots: &[u32],
+    include_tree: bool,
+) -> Result<TargetedCoreAudioProcessSnapshot, CapabilityError> {
+    if !include_tree {
+        let proc_map = collect_targeted_bsd_proc_map(roots, &[], false);
+        let mut live = Vec::with_capacity(roots.len());
+        for &pid in roots {
+            if pid > 0
+                && let Some(rec) = proc_map.get(&pid)
+                && let Some(obj_id) = crate::native_bridge::translate_pid_to_process_object(pid)
+            {
+                live.push((obj_id, pid, rec.start_time_us));
+            }
+        }
+        return Ok((proc_map, live));
+    }
+    let raw = crate::native_bridge::list_coreaudio_process_pids()?;
+    let mut candidate_pids = Vec::with_capacity(raw.len());
+    for &(_obj_id, pid) in &raw {
+        if pid > 0 {
+            candidate_pids.push(pid);
+        }
+    }
+    let proc_map = collect_targeted_bsd_proc_map(roots, &candidate_pids, include_tree);
+    let mut live = Vec::with_capacity(raw.len());
+    for (obj_id, pid) in raw {
+        if let Some(rec) = proc_map.get(&pid) {
+            live.push((obj_id, pid, rec.start_time_us));
+        }
+    }
+    Ok((proc_map, live))
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn collect_targeted_coreaudio_process_objects(
+    roots: &[u32],
+    include_tree: bool,
+) -> Result<TargetedCoreAudioProcessSnapshot, CapabilityError> {
+    let proc_map = collect_targeted_bsd_proc_map(roots, &[], include_tree);
+    Ok((proc_map, Vec::new()))
 }
 
 #[cfg(target_os = "macos")]
@@ -198,7 +247,9 @@ pub fn collect_macos_backend_inventory_with_state(
     }
 
     let mut rolled_app_audio: BTreeMap<u32, Option<bool>> = BTreeMap::new();
-    if let Ok(ca_only_backends) = Backends::new(None, None, Some(vec![BackendId::CoreAudio])) {
+    if !ca_objs.is_empty()
+        && let Ok(ca_only_backends) = Backends::new(None, None, Some(vec![BackendId::CoreAudio]))
+    {
         let roll_inv = BackendRawInventory {
             processes: all_procs
                 .iter()
@@ -286,35 +337,101 @@ pub fn collect_macos_backend_inventory_with_state(
     out
 }
 
-pub fn collect_macos_backend_inventory(
-    backends: &Backends,
+pub fn collect_macos_backend_inventory_for_query(
+    query: &DiscoveryQuery,
 ) -> Result<BackendRawInventory, CapabilityError> {
-    let (proc_table, ca_objs) = collect_live_coreaudio_process_objects()?;
+    query.backends.validate()?;
+    let mac_backends = query.backends.for_os(PlatformOs::MacOs);
+    let want_ca = mac_backends.contains(&BackendId::CoreAudio);
+    let want_sck = mac_backends.contains(&BackendId::ScreenCaptureKit);
+    let want_procs_or_apps = query.include_processes || query.include_applications;
+    let want_out_devs = query.include_output_devices && want_ca;
+    let want_in_devs = query.include_input_devices && want_ca;
+
     #[cfg(target_os = "macos")]
     {
         let os_ver = crate::native_bridge::os_version();
-        let sck_granted = crate::native_bridge::sck_preflight_granted();
-        let running_apps = crate::native_bridge::list_running_applications().unwrap_or_default();
-        let want_sck = backends
-            .for_os(PlatformOs::MacOs)
-            .contains(&BackendId::ScreenCaptureKit);
-        let sck_apps = if want_sck && sck_granted {
-            collect_live_sck_applications(&proc_table).unwrap_or_default()
+        let sck_only_non_audio =
+            !want_ca && want_sck && !query.active_only && query.include_non_audio;
+        let (proc_table, ca_objs, running_apps, sck_apps, sck_granted) = if !want_procs_or_apps {
+            (BTreeMap::new(), Vec::new(), Vec::new(), Vec::new(), false)
+        } else if sck_only_non_audio {
+            // Skip Core Audio HAL initialization and full process-table scans when only
+            // ScreenCaptureKit applications (including non-audio apps) are requested.
+            let sck_granted = crate::native_bridge::sck_preflight_granted();
+            if sck_granted && os_ver >= MIN_SCREENCAPTUREKIT_AUDIO_OS_VERSION {
+                let raw_apps = crate::native_bridge::list_sck_shareable_applications()?;
+                let mut targeted_procs = BTreeMap::new();
+                let mut targeted_sck = Vec::with_capacity(raw_apps.len());
+                for (pid, bundle_id, app_name) in raw_apps {
+                    if let Ok(proc_rec) = crate::proc_info::inspect_bsd_process(pid) {
+                        let start_time_us = proc_rec.start_time_us;
+                        targeted_procs.insert(pid, proc_rec);
+                        targeted_sck.push(SckShareableAppRecord {
+                            pid,
+                            start_time_us,
+                            bundle_id,
+                            app_name,
+                        });
+                    }
+                }
+                (targeted_procs, Vec::new(), Vec::new(), targeted_sck, true)
+            } else {
+                (
+                    BTreeMap::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    sck_granted,
+                )
+            }
         } else {
-            Vec::new()
+            let (proc_table, ca_objs) = match collect_live_coreaudio_process_objects() {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if want_ca {
+                        return Err(err);
+                    }
+                    (collect_bsd_proc_table()?, Vec::new())
+                }
+            };
+            let sck_granted = want_sck && crate::native_bridge::sck_preflight_granted();
+            let running_apps =
+                crate::native_bridge::list_running_applications().unwrap_or_default();
+            let sck_apps = if want_sck && sck_granted {
+                match collect_live_sck_applications(&proc_table) {
+                    Ok(apps) => apps,
+                    Err(err) => {
+                        if !want_ca {
+                            return Err(err);
+                        }
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            (proc_table, ca_objs, running_apps, sck_apps, sck_granted)
         };
-        let out_devs: Vec<(String, String, bool)> =
+
+        let out_devs: Vec<(String, String, bool)> = if want_out_devs {
             crate::native_bridge::list_coreaudio_output_devices()
                 .unwrap_or_default()
                 .into_iter()
                 .map(|(_id, uid, name, _rate, _ch, is_def)| (uid, name, is_def))
-                .collect();
-        let in_devs: Vec<(String, String, bool)> =
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let in_devs: Vec<(String, String, bool)> = if want_in_devs {
             crate::native_bridge::list_coreaudio_input_devices()
                 .unwrap_or_default()
                 .into_iter()
                 .map(|(_id, uid, name, _rate, _ch, _transport, is_def)| (uid, name, is_def))
-                .collect();
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(collect_macos_backend_inventory_with_state(
             &proc_table,
             &ca_objs,
@@ -324,21 +441,35 @@ pub fn collect_macos_backend_inventory(
             &in_devs,
             os_ver,
             sck_granted,
-            backends,
+            &query.backends,
         ))
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let out_devs = vec![(
-            "BuiltInSpeakerDevice".to_owned(),
-            "MacBook Pro Speakers".to_owned(),
-            true,
-        )];
-        let in_devs = vec![(
-            "BuiltInMicrophoneDevice".to_owned(),
-            "MacBook Pro Microphone".to_owned(),
-            true,
-        )];
+        let _ = want_sck;
+        let (proc_table, ca_objs) = if want_procs_or_apps {
+            collect_live_coreaudio_process_objects()?
+        } else {
+            (BTreeMap::new(), Vec::new())
+        };
+        let out_devs = if want_out_devs {
+            vec![(
+                "BuiltInSpeakerDevice".to_owned(),
+                "MacBook Pro Speakers".to_owned(),
+                true,
+            )]
+        } else {
+            Vec::new()
+        };
+        let in_devs = if want_in_devs {
+            vec![(
+                "BuiltInMicrophoneDevice".to_owned(),
+                "MacBook Pro Microphone".to_owned(),
+                true,
+            )]
+        } else {
+            Vec::new()
+        };
         Ok(collect_macos_backend_inventory_with_state(
             &proc_table,
             &ca_objs,
@@ -348,9 +479,16 @@ pub fn collect_macos_backend_inventory(
             &in_devs,
             (15, 7, 9),
             false,
-            backends,
+            &query.backends,
         ))
     }
+}
+
+pub fn collect_macos_backend_inventory(
+    backends: &Backends,
+) -> Result<BackendRawInventory, CapabilityError> {
+    let query = DiscoveryQuery::all_for_os(PlatformOs::MacOs).with_backends(backends.clone());
+    collect_macos_backend_inventory_for_query(&query)
 }
 
 struct WatcherWorker {
@@ -514,17 +652,17 @@ impl DiscoveryBackend for PlatformDiscovery {
     }
 
     fn default_output_device_id(&self) -> Result<Option<Arc<str>>, CapabilityError> {
-        if !self.is_watcher_running() {
-            self.refresh_once()?;
+        if self.is_watcher_running() {
+            return Ok(self.service.default_output_device_id());
         }
-        Ok(self.service.default_output_device_id())
+        Ok(query_macos_default_output_uid_now().map(Arc::from))
     }
 
     fn default_input_device_id(&self) -> Result<Option<Arc<str>>, CapabilityError> {
-        if !self.is_watcher_running() {
-            self.refresh_once()?;
+        if self.is_watcher_running() {
+            return Ok(self.service.default_input_device_id());
         }
-        Ok(self.service.default_input_device_id())
+        Ok(query_macos_default_input_uid_now().map(Arc::from))
     }
 
     fn process(
@@ -541,13 +679,22 @@ impl DiscoveryBackend for PlatformDiscovery {
 
     fn discover_query(&self, query: &DiscoveryQuery) -> Result<TargetCatalog, CapabilityError> {
         query.backends.validate()?;
-        let inv = collect_macos_backend_inventory(&query.backends)?;
-        self.service
-            .update_backend_inventory(inv, query)
-            .map_err(CapabilityError::from)?;
-        self.service
-            .discover_query(query)
-            .map_err(CapabilityError::from)
+        let is_full_query = query.include_processes
+            && query.include_applications
+            && query.include_output_devices
+            && query.include_input_devices;
+        if self.is_watcher_running() || is_full_query {
+            let inv = collect_macos_backend_inventory_for_query(query)?;
+            self.service
+                .update_backend_inventory(inv, query)
+                .map_err(CapabilityError::from)?;
+            return self
+                .service
+                .discover_query(query)
+                .map_err(CapabilityError::from);
+        }
+        let inv = collect_macos_backend_inventory_for_query(query)?;
+        build_catalog_from_backend_inventory(&inv, query, 1).map_err(CapabilityError::from)
     }
 
     fn subscribe(
@@ -608,14 +755,7 @@ fn mac_input_observer_state() -> &'static Mutex<DefaultEndpointObserverState> {
 pub fn query_macos_default_output_uid_now() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-        crate::native_bridge::list_coreaudio_output_devices()
-            .ok()
-            .and_then(|devs| {
-                devs.iter()
-                    .find(|d| d.5)
-                    .or_else(|| devs.first())
-                    .map(|d| d.1.clone())
-            })
+        crate::native_bridge::copy_default_device_uid(false)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -626,18 +766,33 @@ pub fn query_macos_default_output_uid_now() -> Option<String> {
 pub fn query_macos_default_input_uid_now() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
-        crate::native_bridge::list_coreaudio_input_devices()
-            .ok()
-            .and_then(|devs| {
-                devs.iter()
-                    .find(|d| d.6)
-                    .or_else(|| devs.first())
-                    .map(|d| d.1.clone())
-            })
+        crate::native_bridge::copy_default_device_uid(true)
     }
     #[cfg(not(target_os = "macos"))]
     {
         Some("BuiltInMicrophoneDevice".to_owned())
+    }
+}
+
+pub fn has_public_macos_output_device() -> Result<(), CapabilityError> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::native_bridge::has_public_audio_device(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(CapabilityError::ServerUnavailable)
+    }
+}
+
+pub fn has_public_macos_input_device() -> Result<(), CapabilityError> {
+    #[cfg(target_os = "macos")]
+    {
+        crate::native_bridge::has_public_audio_device(true)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err(CapabilityError::ServerUnavailable)
     }
 }
 
@@ -1040,6 +1195,64 @@ mod tests {
         assert_eq!(cat_13.applications[0].active_audio(), Some(true));
         assert_eq!(
             cat_13.applications[0].available_backends().as_ref(),
+            &[BackendId::ScreenCaptureKit][..]
+        );
+    }
+
+    #[test]
+    fn sck_only_non_audio_inventory_populates_exact_application_targets_without_coreaudio() {
+        let mut targeted_procs = BTreeMap::new();
+        targeted_procs.insert(
+            4242,
+            BsdProcRecord {
+                pid: 4242,
+                ppid: 1,
+                start_time_us: 88_123,
+                comm: "MusicPlayer".into(),
+                exe_path: Some("/Applications/MusicPlayer.app/Contents/MacOS/MusicPlayer".into()),
+            },
+        );
+        let sck_apps = vec![SckShareableAppRecord {
+            pid: 4242,
+            start_time_us: 88_123,
+            bundle_id: "example.music.player".into(),
+            app_name: "Music Player".into(),
+        }];
+        let sck_only =
+            Backends::new(None, None, Some(vec![BackendId::ScreenCaptureKit])).expect("sck only");
+        let inv = collect_macos_backend_inventory_with_state(
+            &targeted_procs,
+            &[],
+            &[],
+            &sck_apps,
+            &[],
+            &[],
+            (15, 7, 9),
+            true,
+            &sck_only,
+        );
+        assert_eq!(inv.devices.len(), 0);
+        assert_eq!(inv.processes.len(), 1);
+
+        let query = DiscoveryQuery::from_filter_for_os(
+            PlatformOs::MacOs,
+            &DiscoveryFilter::applications(false, true),
+        )
+        .with_backends(sck_only);
+        let cat = build_catalog_from_backend_inventory(&inv, &query, 1).expect("catalog");
+        assert_eq!(cat.applications.len(), 1);
+        let app = &cat.applications[0];
+        assert_eq!(app.pid(), Some(4242));
+        assert_eq!(app.process_start_time(), Some(88_123));
+        assert_eq!(
+            app.app_id().map(AsRef::as_ref),
+            Some("example.music.player")
+        );
+        assert_eq!(app.name().map(AsRef::as_ref), Some("Music Player"));
+        assert_eq!(app.scope(), ProcessScope::Exact);
+        assert_eq!(app.active_audio(), None);
+        assert_eq!(
+            app.available_backends().as_ref(),
             &[BackendId::ScreenCaptureKit][..]
         );
     }

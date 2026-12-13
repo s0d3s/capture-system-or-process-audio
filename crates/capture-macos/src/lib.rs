@@ -36,15 +36,25 @@ pub type Permissions = core::traits::Permissions<PlatformPermissions>;
 #[cfg(any(test, feature = "native-tests"))]
 pub use capabilities::resolve_macos_plan_with_readiness;
 #[cfg(any(test, feature = "native-tests"))]
-pub use coreaudio_stream::{open_coreaudio_input_point, pack_planar_or_interleaved_f32_into_bytes};
+pub use coreaudio_stream::{
+    advance_split_chunk_timestamp_ns, open_coreaudio_input_point, open_coreaudio_tap_point,
+    pack_planar_or_interleaved_f32_into_bytes, validate_macos_native_f32_format,
+};
 #[cfg(any(test, feature = "native-tests"))]
-pub use discovery::collect_live_coreaudio_process_objects;
+pub use discovery::{
+    collect_live_coreaudio_process_objects, query_macos_default_input_uid_now,
+    query_macos_default_output_uid_now,
+};
 #[cfg(all(target_os = "macos", feature = "native-tests"))]
-pub use native_bridge::NativeTestVirtualMicHandle;
+pub use native_bridge::{
+    NativeTestVirtualMicHandle, query_device_buffer_frame_size, test_reset_sck_shareable_cache,
+    test_sck_delegate_uaf_race, test_sck_shareable_fetch_count,
+};
 #[cfg(all(target_os = "macos", any(test, feature = "native-tests")))]
 pub use native_bridge::{
-    list_coreaudio_input_devices, list_coreaudio_output_devices, microphone_auth_status,
-    os_version, sck_preflight_granted,
+    classify_device_uid, cmtime_value_timescale_to_ns, list_coreaudio_input_devices,
+    list_coreaudio_output_devices, list_coreaudio_process_pids, microphone_auth_status, os_version,
+    sck_preflight_granted, validate_asbd_fields,
 };
 #[cfg(any(test, feature = "native-tests"))]
 pub use proc_info::{current_mach_usage_counts, inspect_process, inspect_process_executable};

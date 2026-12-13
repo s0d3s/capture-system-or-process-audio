@@ -18,6 +18,10 @@ include = [
     "tests/**",
     "!**/__pycache__/**",
     "!**/*.pyc",
+    "!**/*.pyd",
+    "!**/*.pdb",
+    "!**/*.so",
+    "!**/*.dll",
 ]
 
 [workspace]

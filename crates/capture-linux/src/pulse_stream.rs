@@ -348,9 +348,9 @@ mod imp {
         let pa_rate = format.rate();
         let coalesce_frames = ((pa_rate / 100) as usize).clamp(64, 960);
 
-        let lib = Arc::new(PulseLibrary::load(paths).map_err(|err| {
+        let lib = PulseLibrary::load_shared(paths).map_err(|err| {
             err.into_capability_error(BackendId::PulseAudio, paths.pulse_min_version)
-        })?);
+        })?;
         let format = Arc::new(format);
         let stride = format.bytes_per_frame();
         let limits = StorageLimits::new(

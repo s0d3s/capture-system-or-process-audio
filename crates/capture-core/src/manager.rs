@@ -29,6 +29,9 @@ use std::sync::{
 };
 use std::time::Instant;
 
+mod exact_read;
+use exact_read::ExactReadAccumulator;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdmissionError {
     Invalid(CapacityError),
@@ -742,6 +745,7 @@ pub struct OutputStageConfig {
 /// [`IdleOutputClock`] + `StorageBudget`-backed `out_pool` + remainder slicing) reusable across
 /// `PassThrough`, `SharedNativeGraphMix`, and [`MultiInputManager`].
 pub struct OutputStage {
+    budget: StorageBudget,
     input_format: Arc<Format>,
     output_format: Arc<Format>,
     converter: Option<OutputConverter>,
@@ -752,7 +756,7 @@ pub struct OutputStage {
     max_frames_per_block: usize,
     sample_counter: u64,
     last_contributing_mask: u64,
-    out_pool: Pool,
+    out_pool: Option<Pool>,
     out_bytes_scratch: Vec<u8>,
     stage_f32_scratch: Vec<f32>,
     pending_out_slice: Option<(Slice, MixedBlockMetadata)>,
@@ -761,6 +765,26 @@ pub struct OutputStage {
 }
 
 impl OutputStage {
+    fn allocate_out_pool(
+        budget: &StorageBudget,
+        output_queue_slots: usize,
+        out_pool_frames: usize,
+        output_format: &Arc<Format>,
+    ) -> Result<Pool, ManagerError> {
+        let out_limits = StorageLimits::new(
+            output_queue_slots,
+            out_pool_frames,
+            output_format.bytes_per_frame(),
+            usize::MAX,
+        )
+        .map_err(|_| ManagerError::Capacity)?;
+        let out_res = budget
+            .reserve_auxiliary_bytes(out_limits, 0)
+            .map_err(|_| ManagerError::Capacity)?;
+        Pool::new_reserved(out_limits, out_pool_frames, output_format.clone(), out_res)
+            .map_err(|_| ManagerError::Capacity)
+    }
+
     pub fn new(cfg: OutputStageConfig, budget: &StorageBudget) -> Result<Self, ManagerError> {
         if cfg.quantum_frames == 0
             || cfg.max_frames_per_block == 0
@@ -805,24 +829,12 @@ impl OutputStage {
 
         let out_stride = output_format.bytes_per_frame();
         let out_pool_frames = max_out_frames.max(cfg.max_frames_per_block);
-        let out_ceiling = cfg
-            .output_queue_slots
-            .checked_mul(out_pool_frames)
-            .and_then(|f| f.checked_mul(out_stride))
-            .ok_or(ManagerError::Capacity)?;
-        let out_limits = StorageLimits::new(
+        let out_pool = Self::allocate_out_pool(
+            budget,
             cfg.output_queue_slots,
             out_pool_frames,
-            out_stride,
-            out_ceiling,
-        )
-        .map_err(|_| ManagerError::Capacity)?;
-        let out_res = budget
-            .reserve_auxiliary_bytes(out_limits, 0)
-            .map_err(|_| ManagerError::Capacity)?;
-        let out_pool =
-            Pool::new_reserved(out_limits, out_pool_frames, output_format.clone(), out_res)
-                .map_err(|_| ManagerError::Capacity)?;
+            &output_format,
+        )?;
 
         let in_ch = usize::from(cfg.input_format.channels());
         let out_ch = usize::from(output_format.channels());
@@ -834,6 +846,7 @@ impl OutputStage {
         };
 
         Ok(Self {
+            budget: budget.clone(),
             input_format: cfg.input_format,
             output_format,
             converter,
@@ -844,7 +857,7 @@ impl OutputStage {
             max_frames_per_block: cfg.max_frames_per_block,
             sample_counter: 0,
             last_contributing_mask: 0,
-            out_pool,
+            out_pool: Some(out_pool),
             out_bytes_scratch: Vec::with_capacity(out_pool_frames * out_stride),
             stage_f32_scratch: Vec::with_capacity(stage_f32_cap),
             pending_out_slice: None,
@@ -911,6 +924,29 @@ impl OutputStage {
                 .is_some_and(|(_, _, m)| m.synthesized_silence)
     }
 
+    #[inline]
+    pub fn pending_synthesized_silence(&self) -> Option<bool> {
+        if let Some((_, rem_frames, ref meta)) = self.pending_out_bytes
+            && rem_frames > 0
+        {
+            return Some(meta.synthesized_silence);
+        }
+        if let Some((ref slice, ref meta)) = self.pending_out_slice
+            && slice.frames > 0
+        {
+            return Some(meta.synthesized_silence);
+        }
+        None
+    }
+
+    #[inline]
+    pub fn stage_all_pending(&mut self, out_frames: usize, meta: MixedBlockMetadata) {
+        if out_frames > 0 {
+            self.sequence = self.sequence.saturating_add(1);
+            self.pending_out_bytes = Some((0, out_frames, meta));
+        }
+    }
+
     /// Discard any unconsumed `synthesized_silence == true` remainder so newly arrived real audio
     /// is never delayed behind leftover synthesized zeros on sub-quantum reads.
     #[inline]
@@ -942,22 +978,50 @@ impl OutputStage {
             .then(|| self.idle_clock.next_deadline_ns(now_ns))
     }
 
-    pub fn reset_for_input_format(&mut self, new_input_format: Arc<Format>) -> Result<(), Reason> {
+    pub fn reset_for_input_format(
+        &mut self,
+        new_input_format: Arc<Format>,
+    ) -> Result<(), ManagerError> {
         let next_in_quantum =
             default_block_frames_for_rate(new_input_format.rate(), self.max_frames_per_block);
-        let out_quantum = if let Some(conv) = self.converter.as_mut() {
-            conv.reset_for_input_format((*new_input_format).clone())?;
-            let max_out = conv.max_output_frames(self.max_frames_per_block);
-            default_block_frames_for_rate(self.output_format.rate(), max_out)
+        let prev_pool_frames = self
+            .out_pool
+            .as_ref()
+            .map_or(self.max_frames_per_block, Pool::max_frames);
+        let prepared = self
+            .converter
+            .as_ref()
+            .map(|conv| conv.prepare_input((*new_input_format).clone()))
+            .transpose()
+            .map_err(|_| ManagerError::Unsupported)?;
+        let (next_output_format, next_pool_frames, out_quantum) = if let Some(next) = &prepared {
+            let max_out = next.resampler.max_output_frames(self.max_frames_per_block);
+            (
+                self.output_format.clone(),
+                max_out.max(prev_pool_frames),
+                default_block_frames_for_rate(self.output_format.rate(), max_out),
+            )
         } else {
-            if new_input_format.bytes_per_frame() != self.output_format.bytes_per_frame() {
-                return Err(Reason::FormatChanged);
-            }
-            self.output_format = new_input_format.clone();
-            next_in_quantum
+            (
+                new_input_format.clone(),
+                self.max_frames_per_block,
+                next_in_quantum,
+            )
         };
+
+        self.replace_output_pool(&next_output_format, next_pool_frames)?;
+        if let (Some(conv), Some(next)) = (&mut self.converter, prepared) {
+            conv.commit_input(next);
+        }
+        self.output_format = next_output_format;
+        let needed_out_bytes = next_pool_frames * self.output_format.bytes_per_frame();
+        if self.out_bytes_scratch.capacity() < needed_out_bytes {
+            self.out_bytes_scratch
+                .reserve(needed_out_bytes - self.out_bytes_scratch.len());
+        }
         self.idle_clock
-            .set_rate(self.output_format.rate(), out_quantum)?;
+            .set_rate(self.output_format.rate(), out_quantum)
+            .map_err(|_| ManagerError::InvalidConfiguration)?;
         let needed_f32 = (self.max_frames_per_block * usize::from(new_input_format.channels()))
             .max(out_quantum * usize::from(self.output_format.channels()));
         if (!is_unit_gain(self.gain) || self.clamp_f32 || self.silence_on_idle)
@@ -967,6 +1031,69 @@ impl OutputStage {
                 .reserve(needed_f32 - self.stage_f32_scratch.len());
         }
         self.input_format = new_input_format;
+        Ok(())
+    }
+
+    #[allow(deprecated, reason = "fetch_update supports the minimum Rust version")]
+    fn replace_output_pool(
+        &mut self,
+        format: &Arc<Format>,
+        frames: usize,
+    ) -> Result<(), ManagerError> {
+        let pool = self.out_pool.as_ref().ok_or(ManagerError::InvalidState)?;
+        if pool.format() == format.as_ref() && pool.max_frames() == frames {
+            return Ok(());
+        }
+        let slots = pool.limits().slots();
+        // An owned read can keep the old generation charged after the switch.
+        let pinned = pool.blocks.iter().any(|block| {
+            let pending = self
+                .pending_out_slice
+                .as_ref()
+                .is_some_and(|(slice, _)| Arc::ptr_eq(block, &slice.block.owner));
+            Arc::strong_count(block) > 1 + usize::from(pending)
+        });
+        if pinned {
+            let replacement = Self::allocate_out_pool(&self.budget, slots, frames, format)?;
+            self.clear_pending_output();
+            self.out_pool = Some(replacement);
+            return Ok(());
+        }
+
+        // Reserve only growth before releasing the old blocks. Failure leaves
+        // the old pool and pending reads intact, even with concurrent admissions.
+        let budget = &self.budget.0;
+        let limits =
+            StorageLimits::new(slots, frames, format.bytes_per_frame(), budget.byte_ceiling)
+                .map_err(|_| ManagerError::Capacity)?;
+        let old = pool.limits().total_bytes();
+        let new = limits.total_bytes();
+        let mut charge = pool.blocks[0]
+            ._reservation
+            .as_ref()
+            .ok_or(ManagerError::InvalidState)?
+            .retain();
+        if new > old {
+            budget
+                .bytes
+                .fetch_update(SeqCst, SeqCst, |used| {
+                    used.checked_add(new - old)
+                        .filter(|&n| n <= budget.byte_ceiling)
+                })
+                .map_err(|_| ManagerError::Capacity)?;
+        }
+        self.clear_pending_output();
+        self.out_pool = None;
+        let reservation = Arc::get_mut(&mut charge.0).expect("unshared output pool reservation");
+        reservation.bytes = new;
+        reservation.pcm_bytes = new;
+        if old > new {
+            reservation.budget.bytes.fetch_sub(old - new, SeqCst);
+        }
+        self.out_pool = Some(
+            Pool::new_reserved(limits, frames, format.clone(), charge)
+                .map_err(|_| ManagerError::InvalidState)?,
+        );
         Ok(())
     }
 
@@ -1010,6 +1137,34 @@ impl OutputStage {
         self.stage_f32_internal(in_samples, meta)
     }
 
+    #[inline]
+    fn stage_raw_buffer(
+        &mut self,
+        input: &mut Vec<u8>,
+        bytes: usize,
+        meta: &mut MixedBlockMetadata,
+        now_ns: u64,
+    ) -> Result<usize, ReadError> {
+        if self.converter.is_some() || !is_unit_gain(self.gain) || self.clamp_f32 {
+            return self.process_raw_bytes(&input[..bytes], meta, now_ns);
+        }
+        // Both buffers have native block capacity. Transfer the filled prefix
+        // instead of copying it again before delivery or a silence transition.
+        let frames = bytes / self.input_format.bytes_per_frame();
+        self.record_raw_frames(frames, meta, now_ns);
+        input.truncate(bytes);
+        std::mem::swap(input, &mut self.out_bytes_scratch);
+        Ok(frames)
+    }
+
+    #[inline]
+    fn record_raw_frames(&mut self, frames: usize, meta: &MixedBlockMetadata, now_ns: u64) {
+        self.evict_pending_silence();
+        self.idle_clock
+            .record_real_frames(now_ns, frames, self.input_format.rate());
+        self.last_contributing_mask = meta.contributing_mask;
+    }
+
     /// Process raw native PCM bytes (in `input_format`) directly into internal `out_bytes_scratch`
     /// for `PassThrough` and `SharedNativeGraphMix` without `FrameReblocker` buffering.
     pub fn process_raw_bytes(
@@ -1029,10 +1184,7 @@ impl OutputStage {
         if in_frames > self.max_frames_per_block {
             return Err(ReadError::InvalidDestination);
         }
-        self.evict_pending_silence();
-        self.idle_clock
-            .record_real_frames(now_ns, in_frames, self.input_format.rate());
-        self.last_contributing_mask = meta.contributing_mask;
+        self.record_raw_frames(in_frames, meta, now_ns);
 
         let out_frames = if is_unit_gain(self.gain) && !self.clamp_f32 {
             if let Some(conv) = self.converter.as_mut() {
@@ -1372,20 +1524,23 @@ impl OutputStage {
         }
 
         if let Some((byte_off, rem_frames, meta)) = self.pending_out_bytes.take() {
-            let stride = self.out_pool.format().bytes_per_frame();
+            let pool = self
+                .out_pool
+                .as_mut()
+                .ok_or(ReadError::InvalidDestination)?;
+            let stride = pool.format().bytes_per_frame();
             let emit_frames = rem_frames.min(req_frames);
             let emit_bytes = emit_frames * stride;
             self.sequence = self.sequence.saturating_add(1);
             let hdr = Header {
                 sequence: self.sequence,
                 segment: meta.membership_version,
-                generation: 1,
+                generation: pool.generation(),
                 frames: emit_frames,
                 sample_position: None,
                 timestamp: None,
             };
-            let block = self
-                .out_pool
+            let block = pool
                 .offer(
                     &self.out_bytes_scratch[byte_off..byte_off + emit_bytes],
                     hdr,
@@ -1494,17 +1649,20 @@ impl OutputStage {
         meta: MixedBlockMetadata,
     ) -> Result<(ReadResult, MixedBlockMetadata), ReadError> {
         let req_frames = requested_frames.max(1);
+        let pool = self
+            .out_pool
+            .as_mut()
+            .ok_or(ReadError::InvalidDestination)?;
         self.sequence = self.sequence.saturating_add(1);
         let hdr = Header {
             sequence: self.sequence,
             segment: meta.membership_version,
-            generation: 1,
+            generation: pool.generation(),
             frames: out_frames,
             sample_position: None,
             timestamp: None,
         };
-        let block = self
-            .out_pool
+        let block = pool
             .offer(&self.out_bytes_scratch, hdr)
             .map_err(|_| ReadError::InvalidDestination)?;
         let emit_frames = out_frames.min(req_frames);
@@ -1593,6 +1751,26 @@ fn empty_read_result(reason: PartialReason) -> ReadResult {
     }
 }
 
+#[inline]
+fn merge_mixed_metadata(acc: &mut MixedBlockMetadata, next: MixedBlockMetadata) {
+    acc.membership_version = next.membership_version;
+    acc.contributing_mask |= next.contributing_mask;
+    acc.late_inputs |= next.late_inputs;
+    acc.failed_inputs |= next.failed_inputs;
+    acc.nonfinite_inputs |= next.nonfinite_inputs;
+    acc.clipped_samples = acc.clipped_samples.saturating_add(next.clipped_samples);
+    acc.nonfinite_samples = acc.nonfinite_samples.saturating_add(next.nonfinite_samples);
+    acc.drift_slips = acc.drift_slips.saturating_add(next.drift_slips);
+    acc.skew_estimate_ns = match (acc.skew_estimate_ns, next.skew_estimate_ns) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    acc.skew_uncertainty_ns = match (acc.skew_uncertainty_ns, next.skew_uncertainty_ns) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+}
+
 enum StageEmitOp {
     Deliver(usize, MixedBlockMetadata),
     PopPending,
@@ -1611,6 +1789,7 @@ pub struct PassThroughStage {
     clock: MonotonicReadClock,
     max_frames_per_block: usize,
     raw_in_scratch: Vec<u8>,
+    pending_boundary: Option<crate::ordering::Control>,
 }
 
 impl PassThroughStage {
@@ -1646,6 +1825,7 @@ impl PassThroughStage {
             clock: MonotonicReadClock::new(),
             max_frames_per_block,
             raw_in_scratch: vec![0u8; max_frames_per_block * in_stride],
+            pending_boundary: None,
         })
     }
 
@@ -1662,6 +1842,7 @@ impl PassThroughStage {
     #[inline]
     pub fn clear_pending_output(&mut self) {
         self.stage.clear_pending_output();
+        self.pending_boundary = None;
     }
 
     #[inline]
@@ -1684,10 +1865,8 @@ impl PassThroughStage {
         new_input_format: Arc<Format>,
         ready: &Arc<ReadySignal>,
     ) -> Result<(), ManagerError> {
-        self.subscription = None;
         self.stage
-            .reset_for_input_format(new_input_format.clone())
-            .map_err(|_| ManagerError::Unsupported)?;
+            .reset_for_input_format(new_input_format.clone())?;
         let needed_bytes = self.max_frames_per_block * new_input_format.bytes_per_frame();
         if self.raw_in_scratch.len() < needed_bytes {
             self.raw_in_scratch.resize(needed_bytes, 0);
@@ -1781,7 +1960,7 @@ impl PassThroughStage {
     #[allow(clippy::too_many_arguments)]
     pub fn read_into_with_clock<S: AudioStreamBackend, C: ReadClock>(
         &mut self,
-        stream: Option<&mut S>,
+        mut stream: Option<&mut S>,
         dst: &mut [u8],
         requested_frames: usize,
         wait: CallerWait,
@@ -1790,31 +1969,19 @@ impl PassThroughStage {
         segment_id: u64,
         relaunch_deadline_ns: Option<u64>,
     ) -> Result<(ReadResult, MixedBlockMetadata), ReadError> {
-        let req_frames = requested_frames.max(1);
-        let out_stride = self.stage.output_format().bytes_per_frame();
-        if dst.len() < req_frames.saturating_mul(out_stride) {
-            return Err(ReadError::InvalidDestination);
-        }
-        if self.stage.has_pending_real_output()
-            && let Some(popped) = self.stage.try_pop_pending_into(dst, req_frames)?
-        {
-            return Ok(popped);
-        }
-        self.schedule_core(
-            stream,
-            req_frames,
-            wait,
-            cancel,
-            clock,
-            segment_id,
-            relaunch_deadline_ns,
-            |stage, op| match op {
-                StageEmitOp::Deliver(out_frames, meta) => stage
-                    .finish_into(dst, out_frames, req_frames, meta)
-                    .map(Some),
-                StageEmitOp::PopPending => stage.try_pop_pending_into(dst, req_frames),
-            },
-        )
+        let acc = ExactReadAccumulator::new(&mut self.stage, dst, requested_frames, wait, clock)?;
+        acc.run(wait, clock, |acc, remaining, step_wait, clock| {
+            self.schedule_core(
+                stream.as_deref_mut(),
+                remaining,
+                step_wait,
+                cancel,
+                clock,
+                segment_id,
+                relaunch_deadline_ns,
+                |stage, op| acc.emit(stage, op),
+            )
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1843,7 +2010,6 @@ impl PassThroughStage {
             }
             CallerWait::Unbounded => None,
         };
-        let notifier = Arc::clone(&self.notifier);
         let deadlines_cell = Cell::new(DeadlineSet {
             caller_ns,
             relaunch_ns: relaunch_deadline_ns,
@@ -1851,7 +2017,7 @@ impl PassThroughStage {
         });
         let mut first_poll_ns = Some(start_ns);
 
-        notifier.poll_until(
+        self.notifier.poll_until(
             cancel,
             || first_poll_ns.take().unwrap_or_else(|| clock.now_ns()),
             |now_ns| deadlines_cell.get().wait_from(now_ns, blocking),
@@ -1862,6 +2028,16 @@ impl PassThroughStage {
                 };
                 if cancel.is_cancelled() {
                     return Some(Ok((empty_read_result(PartialReason::Cancelled), idle_meta)));
+                }
+
+                if !self.stage.has_pending_real_output()
+                    && let Some(mut ctrl) = self.pending_boundary.take()
+                {
+                    self.stage.evict_pending_silence();
+                    ctrl.format = self.stage.output_format().clone();
+                    let mut bnd = empty_read_result(PartialReason::Boundary);
+                    bnd.control = Some(ctrl);
+                    return Some(Ok((bnd, idle_meta)));
                 }
 
                 let mut saw_stream_eof = stream.is_none();
@@ -1890,7 +2066,7 @@ impl PassThroughStage {
                                 std::time::Duration::ZERO,
                                 cancel.clone(),
                             ) {
-                                Ok(raw_res) if raw_res.frames > 0 => {
+                                Ok(mut raw_res) if raw_res.frames > 0 => {
                                     if first_pkt.is_none() {
                                         first_pkt = raw_res.first_packet;
                                     }
@@ -1898,6 +2074,10 @@ impl PassThroughStage {
                                         last_pkt = raw_res.last_packet;
                                     }
                                     accum_in_bytes += raw_res.frames * in_bpf;
+                                    if raw_res.reason == PartialReason::Boundary {
+                                        self.pending_boundary = raw_res.control.take();
+                                        break;
+                                    }
                                     if raw_res.reason == PartialReason::Eof {
                                         saw_stream_eof = true;
                                         break;
@@ -1911,6 +2091,7 @@ impl PassThroughStage {
                                         }
                                         return Some(Ok((raw_res, idle_meta)));
                                     }
+                                    self.pending_boundary = raw_res.control.take();
                                     break;
                                 }
                                 Ok(raw_res) if raw_res.reason == PartialReason::Eof => {
@@ -1941,8 +2122,9 @@ impl PassThroughStage {
                             skew_uncertainty_ns: Some(0),
                             ..Default::default()
                         };
-                        match self.stage.process_raw_bytes(
-                            &self.raw_in_scratch[..accum_in_bytes],
+                        match self.stage.stage_raw_buffer(
+                            &mut self.raw_in_scratch,
+                            accum_in_bytes,
                             &mut meta,
                             now_ns,
                         ) {
@@ -3143,31 +3325,22 @@ impl MultiInputManager {
         wait: CallerWait,
         cancel: &Cancellation,
         clock: &mut C,
-        drain_inputs: impl FnMut(&mut Self, u64),
+        mut drain_inputs: impl FnMut(&mut Self, u64),
     ) -> Result<(ReadResult, MixedBlockMetadata), ReadError> {
-        let req_frames = requested_frames.max(1);
-        let out_stride = self.output_format.bytes_per_frame();
-        if dst.len() < req_frames.saturating_mul(out_stride) {
-            return Err(ReadError::InvalidDestination);
-        }
-        if self.output_stage.has_pending_real_output()
-            && let Some(res) = self.try_pop_pending_into(dst, req_frames)?
-        {
-            return Ok(res);
-        }
-        self.schedule_mixed_core(
-            req_frames,
-            wait,
-            cancel,
-            clock,
-            drain_inputs,
-            |stage, op| match op {
-                StageEmitOp::Deliver(out_frames, meta) => stage
-                    .finish_into(dst, out_frames, req_frames, meta)
-                    .map(Some),
-                StageEmitOp::PopPending => stage.try_pop_pending_into(dst, req_frames),
-            },
-        )
+        let acc =
+            ExactReadAccumulator::new(&mut self.output_stage, dst, requested_frames, wait, clock)?;
+        let (result, meta) = acc.run(wait, clock, |acc, remaining, step_wait, clock| {
+            self.schedule_mixed_core(
+                remaining,
+                step_wait,
+                cancel,
+                clock,
+                &mut drain_inputs,
+                |stage, op| acc.emit(stage, op),
+            )
+        })?;
+        self.last_metadata = Some(meta);
+        Ok((result, meta))
     }
 
     fn expire_due_relaunches(&mut self, now_ns: u64) {
@@ -3395,6 +3568,10 @@ mod tests {
         storage::Pool,
     };
 
+    mod exact_read;
+    mod fixtures;
+    mod format_switch;
+    use fixtures::{MockClock, pooled_stream};
     const ROOT: ProcessIdentity = ProcessIdentity {
         pid: 10,
         generation: 100,
@@ -3965,13 +4142,6 @@ mod tests {
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
         use std::time::Duration;
 
-        struct MockClock(Arc<AtomicU64>);
-        impl ReadClock for MockClock {
-            fn now_ns(&mut self) -> u64 {
-                self.0.load(Relaxed)
-            }
-        }
-
         let fmt = Arc::new(
             Format::new(
                 SampleType::F32,
@@ -4132,94 +4302,10 @@ mod tests {
     #[test]
     fn passthrough_and_multi_input_media_horizon_jitter_burst_and_silence_preemption() {
         use crate::{
-            measurements::Trace,
-            ordering::{self, ControlHandle, Overflow, Stop},
-            reads::ReadStream,
+            ordering::{self, Overflow},
             schema::{Channel, DitherMode, MixerConfig, Provenance},
-            stream_runtime::{
-                EndReason, StreamReadContext, poll_read_stream, poll_read_stream_into,
-            },
         };
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-        use std::time::Duration;
-
-        struct MockClock(Arc<AtomicU64>);
-        impl ReadClock for MockClock {
-            fn now_ns(&mut self) -> u64 {
-                self.0.load(Relaxed)
-            }
-        }
-
-        struct PooledTestStream {
-            format: Arc<Format>,
-            reads: ReadStream,
-            ready: Arc<ReadySignal>,
-            cancel: Cancellation,
-        }
-
-        impl AudioStreamBackend for PooledTestStream {
-            fn format(&self) -> &Arc<Format> {
-                &self.format
-            }
-            fn trace(&self) -> Option<&Arc<Trace>> {
-                None
-            }
-            fn control_handle(&self) -> ControlHandle {
-                self.reads.control_handle()
-            }
-            fn default_cancel(&self) -> Cancellation {
-                self.cancel.clone()
-            }
-            fn end_reason(&self) -> Option<EndReason> {
-                None
-            }
-            fn read_with_cancel(
-                &mut self,
-                frames: usize,
-                timeout: Duration,
-                cancel: Cancellation,
-            ) -> Result<ReadResult, ReadError> {
-                poll_read_stream(
-                    StreamReadContext {
-                        reads: &self.reads,
-                        ready: &self.ready,
-                        trace: None,
-                    },
-                    frames,
-                    timeout,
-                    cancel,
-                )
-            }
-            fn read_into_with_cancel(
-                &mut self,
-                destination: &mut [u8],
-                frames: usize,
-                timeout: Duration,
-                cancel: Cancellation,
-            ) -> Result<ReadResult, ReadError> {
-                poll_read_stream_into(
-                    StreamReadContext {
-                        reads: &self.reads,
-                        ready: &self.ready,
-                        trace: None,
-                    },
-                    self.format.clone(),
-                    destination,
-                    frames,
-                    timeout,
-                    cancel,
-                )
-            }
-            fn stop(&self, mode: Stop) {
-                self.reads.control_handle().stop(mode);
-            }
-            fn resources_done(&self) -> bool {
-                true
-            }
-            fn wait_cleanup(&self, _timeout: Duration) -> bool {
-                true
-            }
-        }
 
         let budget = StorageBudget::new(8, 8 * 1024 * 1024).unwrap();
         let stereo_48k = Arc::new(
@@ -4232,20 +4318,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let limits = StorageLimits::new(8, 2048, 8, 8 * 2048 * 8).unwrap();
-        let res = budget.reserve(limits, 0).unwrap();
-        let (mut prod, reader) = ordering::channel(
-            Pool::new_reserved(limits, 2048, stereo_48k.clone(), res).unwrap(),
-            8,
-        )
-        .unwrap();
-        let ready = Arc::new(ReadySignal::new());
-        let mut stream = PooledTestStream {
-            format: stereo_48k.clone(),
-            reads: ReadStream::new(reader),
-            ready: ready.clone(),
-            cancel: Cancellation::default(),
-        };
+        let (mut prod, ready, mut stream) = pooled_stream(&budget, &stereo_48k, 8, 2048);
 
         let t_proc = CaptureTarget::process(ROOT, ProcessScope::Tree, OnRootExit::Stop).unwrap();
         let req = CaptureRequest::single(t_proc).with_mixer_config(MixerConfig {
@@ -4442,19 +4515,7 @@ mod tests {
             Layout::Known(Arc::from([Channel::FrontLeft, Channel::FrontRight])),
         )
         .unwrap();
-        let res2 = budget.reserve(limits, 0).unwrap();
-        let (mut prod2, reader2) = ordering::channel(
-            Pool::new_reserved(limits, 2048, stereo_48k.clone(), res2).unwrap(),
-            8,
-        )
-        .unwrap();
-        let ready2 = Arc::new(ReadySignal::new());
-        let mut stream2 = PooledTestStream {
-            format: stereo_48k.clone(),
-            reads: ReadStream::new(reader2),
-            ready: ready2.clone(),
-            cancel: Cancellation::default(),
-        };
+        let (mut prod2, ready2, mut stream2) = pooled_stream(&budget, &stereo_48k, 8, 2048);
         let req_conv = CaptureRequest::single(
             CaptureTarget::process(ROOT, ProcessScope::Tree, OnRootExit::Stop).unwrap(),
         )
@@ -4499,13 +4560,6 @@ mod tests {
     fn multi_input_lossless_idle_eof_tail_flush_and_cross_clock_drift_gating() {
         use crate::schema::{Channel, DitherMode, MixerConfig, Provenance};
         use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-
-        struct MockClock(Arc<AtomicU64>);
-        impl ReadClock for MockClock {
-            fn now_ns(&mut self) -> u64 {
-                self.0.load(Relaxed)
-            }
-        }
 
         let stereo_48k = Arc::new(
             Format::new(

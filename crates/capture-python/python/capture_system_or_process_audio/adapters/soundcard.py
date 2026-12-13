@@ -378,7 +378,11 @@ def default_speaker(
     _table: DeviceIndexTable | None = None,
 ) -> Speaker:
     """Return the default system output speaker descriptor."""
-    table = _table if _table is not None else DeviceIndexTable.from_system(backends=backends)
+    table = (
+        _table
+        if _table is not None
+        else DeviceIndexTable.from_system(backends=backends, include_inputs=False)
+    )
     entry = table.default_loopback_entry()
     if entry is not None:
         return _entry_to_speaker(entry)
@@ -392,7 +396,15 @@ def all_microphones(
     _table: DeviceIndexTable | None = None,
 ) -> list[Microphone]:
     """Return all discovered microphones (and loopback output endpoints if ``include_loopback=True``)."""
-    table = _table if _table is not None else DeviceIndexTable.from_system(backends=backends)
+    table = (
+        _table
+        if _table is not None
+        else DeviceIndexTable.from_system(
+            backends=backends,
+            include_inputs=True,
+            include_outputs=bool(include_loopback),
+        )
+    )
     return [_entry_to_mic(e) for e in table.entries if include_loopback or not e.is_loopback]
 
 
@@ -402,7 +414,11 @@ def all_speakers(
     _table: DeviceIndexTable | None = None,
 ) -> list[Speaker]:
     """Return all discovered output speaker endpoints."""
-    table = _table if _table is not None else DeviceIndexTable.from_system(backends=backends)
+    table = (
+        _table
+        if _table is not None
+        else DeviceIndexTable.from_system(backends=backends, include_inputs=False)
+    )
     return [_entry_to_speaker(e) for e in table.entries if e.is_loopback]
 
 
@@ -427,7 +443,15 @@ def get_microphone(
             isloopback=True,
         )
 
-    table = _table if _table is not None else DeviceIndexTable.from_system(backends=backends)
+    table = (
+        _table
+        if _table is not None
+        else DeviceIndexTable.from_system(
+            backends=backends,
+            include_inputs=True,
+            include_outputs=bool(include_loopback),
+        )
+    )
     if isinstance(id, int) and not isinstance(id, bool):
         entry = table.get_by_index(id, include_loopback=include_loopback)
     elif isinstance(id, str):
@@ -444,7 +468,11 @@ def get_speaker(
     _table: DeviceIndexTable | None = None,
 ) -> Speaker:
     """Look up an output speaker descriptor by device ID, name substring, or index."""
-    table = _table if _table is not None else DeviceIndexTable.from_system(backends=backends)
+    table = (
+        _table
+        if _table is not None
+        else DeviceIndexTable.from_system(backends=backends, include_inputs=False)
+    )
     if isinstance(id, int) and not isinstance(id, bool):
         loop_entries = [e for e in table.entries if e.is_loopback]
         if id < 0 or id >= len(loop_entries):

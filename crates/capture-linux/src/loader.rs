@@ -45,6 +45,7 @@ pub const REQUIRED_PIPEWIRE_SYMBOLS: &[&[u8]] = &[
     b"pw_stream_queue_buffer\0",
     b"pw_stream_get_time_n\0",
     b"pw_stream_get_state\0",
+    b"pw_stream_get_node_id\0",
     b"pw_proxy_add_listener\0",
     b"pw_proxy_add_object_listener\0",
     b"pw_proxy_destroy\0",
@@ -158,6 +159,18 @@ pub struct LinuxClientPaths {
     pub pulse_so: String,
     pub pipewire_min_version: (u32, u32, u32),
     pub pulse_min_version: (u32, u32, u32),
+}
+
+impl LinuxClientPaths {
+    #[inline]
+    pub fn is_default_pipewire(&self) -> bool {
+        self.pipewire_so == DEFAULT_PIPEWIRE_SO && self.pipewire_min_version == MIN_PIPEWIRE_VERSION
+    }
+
+    #[inline]
+    pub fn is_default_pulse(&self) -> bool {
+        self.pulse_so == DEFAULT_PULSE_SO && self.pulse_min_version == MIN_PULSEAUDIO_VERSION
+    }
 }
 
 impl Default for LinuxClientPaths {
@@ -753,6 +766,7 @@ mod imp {
         pub pw_stream_queue_buffer: unsafe extern "C" fn(*mut c_void, *mut PwBuffer) -> c_int,
         pub pw_stream_get_time_n: unsafe extern "C" fn(*mut c_void, *mut PwTime, usize) -> c_int,
         pub pw_stream_get_state: unsafe extern "C" fn(*mut c_void, *mut *const c_char) -> c_int,
+        pub pw_stream_get_node_id: unsafe extern "C" fn(*mut c_void) -> u32,
         pub pw_proxy_add_listener:
             unsafe extern "C" fn(*mut c_void, *mut SpaHook, *const c_void, *mut c_void),
         pub pw_proxy_add_object_listener:
@@ -761,7 +775,26 @@ mod imp {
         _lib: Library,
     }
 
+    static SHARED_PIPEWIRE_LIB: std::sync::OnceLock<std::sync::Arc<PipeWireLibrary>> =
+        std::sync::OnceLock::new();
+    static SHARED_PULSE_LIB: std::sync::OnceLock<std::sync::Arc<PulseLibrary>> =
+        std::sync::OnceLock::new();
+
     impl PipeWireLibrary {
+        pub fn load_shared(
+            paths: &LinuxClientPaths,
+        ) -> Result<std::sync::Arc<Self>, ClientLoadError> {
+            if paths.is_default_pipewire() {
+                if let Some(cached) = SHARED_PIPEWIRE_LIB.get() {
+                    return Ok(std::sync::Arc::clone(cached));
+                }
+                let loaded = std::sync::Arc::new(Self::load(paths)?);
+                let _ = SHARED_PIPEWIRE_LIB.set(std::sync::Arc::clone(&loaded));
+                return Ok(loaded);
+            }
+            Ok(std::sync::Arc::new(Self::load(paths)?))
+        }
+
         pub fn load(paths: &LinuxClientPaths) -> Result<Self, ClientLoadError> {
             // SAFETY: dynamically loads the requested system PipeWire shared library and resolves
             // its C ABI symbols while keeping `Library` alive inside `Self`.
@@ -825,6 +858,7 @@ mod imp {
                     pw_stream_queue_buffer: *lib.get(b"pw_stream_queue_buffer\0").unwrap(),
                     pw_stream_get_time_n: *lib.get(b"pw_stream_get_time_n\0").unwrap(),
                     pw_stream_get_state: *lib.get(b"pw_stream_get_state\0").unwrap(),
+                    pw_stream_get_node_id: *lib.get(b"pw_stream_get_node_id\0").unwrap(),
                     pw_proxy_add_listener: *lib.get(b"pw_proxy_add_listener\0").unwrap(),
                     pw_proxy_add_object_listener: *lib
                         .get(b"pw_proxy_add_object_listener\0")
@@ -1125,6 +1159,20 @@ mod imp {
     }
 
     impl PulseLibrary {
+        pub fn load_shared(
+            paths: &LinuxClientPaths,
+        ) -> Result<std::sync::Arc<Self>, ClientLoadError> {
+            if paths.is_default_pulse() {
+                if let Some(cached) = SHARED_PULSE_LIB.get() {
+                    return Ok(std::sync::Arc::clone(cached));
+                }
+                let loaded = std::sync::Arc::new(Self::load(paths)?);
+                let _ = SHARED_PULSE_LIB.set(std::sync::Arc::clone(&loaded));
+                return Ok(loaded);
+            }
+            Ok(std::sync::Arc::new(Self::load(paths)?))
+        }
+
         pub fn load(paths: &LinuxClientPaths) -> Result<Self, ClientLoadError> {
             // SAFETY: dynamically loads the requested system PulseAudio shared library and resolves
             // its C ABI symbols while keeping `Library` alive inside `Self`.
@@ -1254,7 +1302,7 @@ mod imp {
     pub fn probe_pipewire_server(
         paths: &LinuxClientPaths,
     ) -> Result<PipeWireServerIdentity, CapabilityError> {
-        let lib = PipeWireLibrary::load(paths).map_err(|err| {
+        let lib = PipeWireLibrary::load_shared(paths).map_err(|err| {
             err.into_capability_error(BackendId::PipeWire, paths.pipewire_min_version)
         })?;
         struct ProbeState {
@@ -1360,7 +1408,7 @@ mod imp {
                 return Err(CapabilityError::ServerUnavailable);
             }
             Ok(PipeWireServerIdentity {
-                library_version: lib.version,
+                library_version: lib.version.clone(),
                 server_version: state.server_version,
                 server_name: state.server_name,
                 default_sink_name: state.default_sink,
@@ -1372,7 +1420,7 @@ mod imp {
     pub fn probe_pulse_server(
         paths: &LinuxClientPaths,
     ) -> Result<PulseServerIdentity, CapabilityError> {
-        let lib = PulseLibrary::load(paths).map_err(|err| {
+        let lib = PulseLibrary::load_shared(paths).map_err(|err| {
             err.into_capability_error(BackendId::PulseAudio, paths.pulse_min_version)
         })?;
 
@@ -1518,7 +1566,7 @@ mod imp {
             let server_version = probe.server_version.unwrap_or_default();
             let server_kind = PulseServerKind::classify(&server_name);
             Ok(PulseServerIdentity {
-                library_version: lib.version,
+                library_version: lib.version.clone(),
                 server_name,
                 server_version,
                 server_kind,

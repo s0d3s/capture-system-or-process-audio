@@ -199,9 +199,12 @@ class OverflowTracker:
 
     def __init__(self, stream: cspa.ManagedStream) -> None:
         self._stream = stream
+        self._is_software_mix = bool(getattr(stream, "is_software_mix", True))
         self._last_dropped = self._query_dropped_total()
 
     def _query_dropped_total(self) -> int:
+        if not self._is_software_mix:
+            return 0
         try:
             return sum(h.dropped_frames for h in self._stream.input_handles())
         except Exception:
@@ -434,11 +437,14 @@ class ExactFrameBuffer:
                     del self._prefetch[:take_bytes]
                     filled_frames += take_frames
 
+            did_read_stream = False
             while filled_frames < req_frames and not self._closed:
+                did_read_stream = True
                 offset = filled_frames * self._bpf
                 rem_frames = req_frames - filled_frames
+                dst_view = mv if (offset == 0 and len(mv) == target_bytes) else mv[offset:target_bytes]
                 outcome = self._stream.read_into(
-                    mv[offset:target_bytes],
+                    dst_view,
                     frames=rem_frames,
                     timeout_ms=timeout_ms,
                     cancel=self._cancel,
@@ -453,7 +459,7 @@ class ExactFrameBuffer:
                 if outcome.reason is cspa.PartialReason.EOF and outcome.frames == 0:
                     break
 
-            if self._overflow.check_dropped_delta():
+            if not did_read_stream and self._overflow.check_dropped_delta():
                 overflowed = True
             self._delivered_frames += filled_frames
             return filled_frames, overflowed
@@ -547,8 +553,21 @@ class DeviceIndexTable:
         self._entries = tuple(entries)
 
     @classmethod
-    def from_system(cls, *, backends: cspa.Backends | None = None) -> DeviceIndexTable:
-        catalog = cspa.discover(backends=backends, include_inputs=True)
+    def from_system(
+        cls,
+        *,
+        backends: cspa.Backends | None = None,
+        include_inputs: bool = True,
+        include_outputs: bool = True,
+    ) -> DeviceIndexTable:
+        query = cspa.DiscoveryQuery(
+            backends=backends,
+            include_applications=False,
+            include_processes=False,
+            include_output_devices=include_outputs,
+            include_inputs=include_inputs,
+        )
+        catalog = cspa.discover_query(query)
         return cls(catalog)
 
     @classmethod
@@ -557,8 +576,18 @@ class DeviceIndexTable:
         service: cspa.DiscoveryService,
         *,
         backends: cspa.Backends | None = None,
+        include_inputs: bool = True,
+        include_outputs: bool = True,
     ) -> DeviceIndexTable:
-        catalog = service.discover(backends=backends, include_inputs=True)
+        query = cspa.DiscoveryQuery(
+            backends=backends,
+            include_applications=False,
+            include_processes=False,
+            include_output_devices=include_outputs,
+            include_inputs=include_inputs,
+            os=service.os,
+        )
+        catalog = service.discover_query(query)
         return cls(catalog)
 
     @property

@@ -30,12 +30,12 @@ use crate::{
     },
     loader::{LinuxClientPaths, probe_pipewire_server, probe_pulse_server},
     pipewire_stream::{
-        PlatformTopologyController, open_pipewire_point, open_pipewire_source_point,
-        start_pipewire_topology_controller,
+        PlatformTopologyController, open_pipewire_fanin_session, open_pipewire_point,
+        open_pipewire_point_validated, open_pipewire_source_point,
     },
     procfs::{
-        collect_proc_stat_table, inspect_process_executable, inspect_process_in_proc_root,
-        pid_belongs_to_target,
+        collect_proc_stat_table, inspect_process_executable,
+        inspect_process_stat_only_in_proc_root, pid_belongs_to_target, root_exit_confirmed,
     },
     pulse_stream::{PlatformStream, open_pulse_point, open_pulse_source_point},
 };
@@ -102,7 +102,7 @@ fn validate_linux_process_targets(targets: &[CaptureTarget]) -> Result<(), Capab
             let expected_gen = target
                 .process_start_time()
                 .ok_or(CapabilityError::InvalidTarget)?;
-            let (stat, _) = inspect_process_in_proc_root(Path::new("/proc"), pid)?;
+            let stat = inspect_process_stat_only_in_proc_root(Path::new("/proc"), pid)?;
             if expected_gen != 0 && stat.starttime_ticks != expected_gen {
                 return Err(CapabilityError::PidReused);
             }
@@ -307,8 +307,96 @@ impl PlatformManager {
 
         validate_linux_process_targets(request.targets())?;
 
-        let pw_ready = probe_pipewire_server(&paths).map(|_| ());
-        let pa_probe = probe_pulse_server(&paths);
+        let allowed_linux = request
+            .backends()
+            .for_os(crate::core::schema::PlatformOs::Linux);
+        let pw_allowed = allowed_linux.contains(&BackendId::PipeWire);
+        let pa_allowed = allowed_linux.contains(&BackendId::PulseAudio);
+        let any_pinned_pulse = request
+            .targets()
+            .iter()
+            .any(|t| t.backend() == Some(BackendId::PulseAudio));
+
+        // Fast path: when PipeWire is primary/allowed and no target explicitly pins PulseAudio,
+        // plan and open PipeWire directly without probing `libpulse` or opening throwaway probe sockets.
+        if pw_allowed && !any_pinned_pulse {
+            let pw_only_plan = resolve_linux_plan_with_readiness(
+                &request,
+                timing,
+                Ok(()),
+                Err(CapabilityError::ServerUnavailable),
+            )?;
+            match Self::open_with_resolved_plan(
+                request.clone(),
+                paths.clone(),
+                cleanup_timeout,
+                policy,
+                timing,
+                observed,
+                pw_only_plan,
+                None,
+                Ok(()),
+                Err(CapabilityError::ServerUnavailable),
+            ) {
+                Ok(mgr) => return Ok(mgr),
+                Err(pw_err) => {
+                    let is_pw_unavailable = matches!(
+                        pw_err,
+                        CapabilityError::ServerUnavailable
+                            | CapabilityError::ClientLibraryUnavailable { .. }
+                            | CapabilityError::BackendVersionTooOld { .. }
+                    );
+                    if !is_pw_unavailable {
+                        return Err(pw_err);
+                    }
+                    if !pa_allowed {
+                        crate::permissions::ensure_linux_socket_permissions(
+                            request.backends(),
+                            &paths,
+                        )?;
+                        return Err(pw_err);
+                    }
+                    let pa_probe = probe_pulse_server(&paths);
+                    let pa_ready = pa_probe.as_ref().map(|_| ()).map_err(Clone::clone);
+                    if pa_ready.is_err() {
+                        crate::permissions::ensure_linux_socket_permissions(
+                            request.backends(),
+                            &paths,
+                        )?;
+                    }
+                    let fallback_plan = resolve_linux_plan_with_readiness(
+                        &request,
+                        timing,
+                        Err(pw_err.clone()),
+                        pa_ready.clone(),
+                    )?;
+                    let pulse_server_kind = pa_probe.as_ref().ok().map(|info| info.server_kind);
+                    return Self::open_with_resolved_plan(
+                        request,
+                        paths,
+                        cleanup_timeout,
+                        policy,
+                        timing,
+                        observed,
+                        fallback_plan,
+                        pulse_server_kind,
+                        Err(pw_err),
+                        pa_ready,
+                    );
+                }
+            }
+        }
+
+        let pw_ready = if pw_allowed {
+            probe_pipewire_server(&paths).map(|_| ())
+        } else {
+            Err(CapabilityError::InvalidBackend)
+        };
+        let pa_probe = if pa_allowed {
+            probe_pulse_server(&paths)
+        } else {
+            Err(CapabilityError::InvalidBackend)
+        };
         let pa_ready = pa_probe.as_ref().map(|_| ()).map_err(Clone::clone);
         if pw_ready.is_err() && pa_ready.is_err() {
             crate::permissions::ensure_linux_socket_permissions(request.backends(), &paths)?;
@@ -331,7 +419,35 @@ impl PlatformManager {
             None
         };
 
-        let mut resolved_targets = request.targets().to_vec();
+        Self::open_with_resolved_plan(
+            request,
+            paths,
+            cleanup_timeout,
+            policy,
+            timing,
+            observed,
+            plan,
+            pulse_server_kind,
+            pw_ready,
+            pa_ready,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_with_resolved_plan(
+        request: CaptureRequest,
+        paths: LinuxClientPaths,
+        cleanup_timeout: Duration,
+        policy: Overflow,
+        timing: TimingRequirement,
+        observed: bool,
+        plan: CapturePlanReport,
+        pulse_server_kind: Option<PulseServerKind>,
+        pw_ready: Result<(), CapabilityError>,
+        pa_ready: Result<(), CapabilityError>,
+    ) -> Result<Self, CapabilityError> {
+        let orig_targets = request.targets().to_vec();
+        let mut resolved_targets = orig_targets.clone();
         for (idx, target) in resolved_targets.iter_mut().enumerate() {
             resolve_pinned_linux_target(target, plan.target_plans[idx].resolved_backend, &paths);
         }
@@ -373,12 +489,15 @@ impl PlatformManager {
                 let target = &final_request.targets()[0];
                 let (pt_stream, pt_topo) = match (b, target.kind()) {
                     (BackendId::PipeWire, TargetKind::Device | TargetKind::DefaultOutput) => {
+                        let was_default = clean_target_device_id(&orig_targets[0]).is_none();
                         let dev = clean_target_device_id(target)
+                            .or_else(|| initial_default_sink.clone())
                             .or_else(|| query_linux_default_sink_now(BackendId::PipeWire, &paths));
-                        let stream = open_pipewire_point(
+                        let stream = open_pipewire_point_validated(
                             &paths,
                             dev.as_deref(),
                             true,
+                            was_default,
                             policy,
                             timing,
                             &budget,
@@ -400,26 +519,15 @@ impl PlatformManager {
                         (PlatformStream::PipeWire(stream), None)
                     }
                     (BackendId::PipeWire, TargetKind::Process | TargetKind::Application) => {
-                        let topo = start_pipewire_topology_controller(
+                        let (stream, topo) = open_pipewire_fanin_session(
                             &paths,
                             final_request.targets().to_vec(),
                             final_request.budgets().max_native_graph_links,
-                        )?;
-                        let stream = match open_pipewire_point(
-                            &paths,
-                            Some(topo.sink_name()),
-                            true,
                             policy,
                             timing,
                             &budget,
                             observed,
-                        ) {
-                            Ok(s) => s,
-                            Err(err) => {
-                                topo.shutdown();
-                                return Err(err);
-                            }
-                        };
+                        )?;
                         topo.set_exit_callback(stream.target_exit_drain_callback());
                         (PlatformStream::PipeWire(stream), Some(topo))
                     }
@@ -470,29 +578,17 @@ impl PlatformManager {
                 }
             }
             CombineResolution::SharedNativeGraphMix(BackendId::PipeWire) => {
-                let topo = start_pipewire_topology_controller(
+                let (raw_stream, topo) = open_pipewire_fanin_session(
                     &paths,
                     final_request.targets().to_vec(),
                     final_request.budgets().max_native_graph_links,
-                )?;
-                let stream = match open_pipewire_point(
-                    &paths,
-                    Some(topo.sink_name()),
-                    true,
                     policy,
                     timing,
                     &budget,
                     observed,
-                ) {
-                    Ok(s) => {
-                        topo.set_exit_callback(s.target_exit_drain_callback());
-                        PlatformStream::PipeWire(s)
-                    }
-                    Err(err) => {
-                        topo.shutdown();
-                        return Err(err);
-                    }
-                };
+                )?;
+                topo.set_exit_callback(raw_stream.target_exit_drain_callback());
+                let stream = PlatformStream::PipeWire(raw_stream);
                 let post_stage = match build_passthrough_stage(&final_request, &stream, &budget) {
                     Ok(st) => st,
                     Err(err) => {
@@ -539,13 +635,18 @@ impl PlatformManager {
                                 BackendId::PipeWire,
                                 TargetKind::Device | TargetKind::DefaultOutput,
                             ) => {
-                                let dev = clean_target_device_id(target).or_else(|| {
-                                    query_linux_default_sink_now(BackendId::PipeWire, &paths)
-                                });
-                                let stream = open_pipewire_point(
+                                let was_default =
+                                    clean_target_device_id(&orig_targets[t_idx]).is_none();
+                                let dev = clean_target_device_id(target)
+                                    .or_else(|| initial_default_sink.clone())
+                                    .or_else(|| {
+                                        query_linux_default_sink_now(BackendId::PipeWire, &paths)
+                                    });
+                                let stream = open_pipewire_point_validated(
                                     &paths,
                                     dev.as_deref(),
                                     true,
+                                    was_default,
                                     policy,
                                     timing,
                                     &budget,
@@ -583,26 +684,15 @@ impl PlatformManager {
                                 BackendId::PipeWire,
                                 TargetKind::Process | TargetKind::Application,
                             ) => {
-                                let single_topo = start_pipewire_topology_controller(
+                                let (stream, single_topo) = open_pipewire_fanin_session(
                                     &paths,
                                     vec![target.clone()],
                                     final_request.budgets().max_native_graph_links,
-                                )?;
-                                let stream = match open_pipewire_point(
-                                    &paths,
-                                    Some(single_topo.sink_name()),
-                                    true,
                                     policy,
                                     timing,
                                     &budget,
                                     observed,
-                                ) {
-                                    Ok(s) => s,
-                                    Err(err) => {
-                                        single_topo.shutdown();
-                                        return Err(err);
-                                    }
-                                };
+                                )?;
                                 single_topo.set_exit_callback(stream.target_exit_drain_callback());
                                 per_input_formats.push((t_backend, stream.format().clone()));
                                 sub_topologies.push((t_idx, single_topo));
@@ -752,13 +842,32 @@ impl PlatformManager {
             }
         };
 
-        let final_plan =
+        let any_pinned_endpoint = orig_targets.iter().any(|t| {
+            matches!(
+                t.kind(),
+                TargetKind::DefaultOutput | TargetKind::DefaultInput
+            ) && t.default_device_mode() == DefaultDeviceMode::Pin
+        });
+        let final_plan = if any_pinned_endpoint {
             resolve_linux_plan_with_readiness(&final_request, timing, pw_ready, pa_ready)
-                .unwrap_or(plan);
-        let default_observer = follow_out_backend
-            .map(|b| PlatformDefaultOutputObserver::acquire_for_backend(Some(b), paths.clone()));
-        let default_source_observer = follow_in_backend
-            .map(|b| PlatformDefaultInputObserver::acquire_for_backend(Some(b), paths.clone()));
+                .unwrap_or(plan)
+        } else {
+            plan
+        };
+        let default_observer = follow_out_backend.map(|b| {
+            PlatformDefaultOutputObserver::acquire_for_backend_with_initial(
+                Some(b),
+                initial_default_sink.clone(),
+                paths.clone(),
+            )
+        });
+        let default_source_observer = follow_in_backend.map(|b| {
+            PlatformDefaultInputObserver::acquire_for_backend_with_initial(
+                Some(b),
+                initial_default_source.clone(),
+                paths.clone(),
+            )
+        });
 
         Ok(Self {
             request: final_request,
@@ -1130,6 +1239,36 @@ impl PlatformManager {
         }
         validate_linux_process_targets(&new_targets)?;
 
+        // Fast path for live PipeWire topology controller reconfiguration (`0` probe sockets).
+        if let PlatformExecutionEngine::PassThrough {
+            topology: Some(topo),
+            ..
+        } = &mut self.engine
+            && new_targets.iter().all(|t| {
+                matches!(t.kind(), TargetKind::Process | TargetKind::Application)
+                    && t.backend() != Some(BackendId::PulseAudio)
+            })
+            && (self.request.targets()[0].gain() - new_targets[0].gain()).abs() <= 1e-6
+        {
+            let candidate_req = self.request.clone().with_targets(new_targets.clone());
+            if let Ok(fast_plan) = resolve_linux_plan_with_readiness(
+                &candidate_req,
+                self.timing,
+                Ok(()),
+                Err(CapabilityError::ServerUnavailable),
+            ) && matches!(
+                fast_plan.combine_resolution,
+                CombineResolution::SharedNativeGraphMix(BackendId::PipeWire)
+                    | CombineResolution::PassThrough(BackendId::PipeWire)
+            ) {
+                topo.update_targets(new_targets.clone())?;
+                self.request = self.request.clone().with_targets(new_targets);
+                self.plan = fast_plan;
+                self.segment_counter = self.segment_counter.saturating_add(1);
+                return Ok(self.segment_counter);
+            }
+        }
+
         let pw_ready = probe_pipewire_server(&self.paths).map(|_| ());
         let pa_probe = probe_pulse_server(&self.paths);
         let pa_ready = pa_probe.as_ref().map(|_| ()).map_err(Clone::clone);
@@ -1140,27 +1279,6 @@ impl PlatformManager {
             pw_ready.clone(),
             pa_ready.clone(),
         )?;
-
-        if let PlatformExecutionEngine::PassThrough {
-            topology: Some(topo),
-            ..
-        } = &mut self.engine
-            && matches!(
-                new_plan.combine_resolution,
-                CombineResolution::SharedNativeGraphMix(BackendId::PipeWire)
-                    | CombineResolution::PassThrough(BackendId::PipeWire)
-            )
-            && new_targets
-                .iter()
-                .all(|t| matches!(t.kind(), TargetKind::Process | TargetKind::Application))
-            && (self.request.targets()[0].gain() - new_targets[0].gain()).abs() <= 1e-6
-        {
-            topo.update_targets(new_targets.clone())?;
-            self.request = self.request.clone().with_targets(new_targets);
-            self.plan = new_plan;
-            self.segment_counter = self.segment_counter.saturating_add(1);
-            return Ok(self.segment_counter);
-        }
 
         if let PlatformExecutionEngine::SoftwareMix {
             block_frames,
@@ -1310,26 +1428,15 @@ impl PlatformManager {
                             Ok(fmt)
                         }
                         (BackendId::PipeWire, TargetKind::Process | TargetKind::Application) => {
-                            let single_topo = start_pipewire_topology_controller(
+                            let (stream, single_topo) = open_pipewire_fanin_session(
                                 &self.paths,
                                 vec![target.clone()],
                                 self.request.budgets().max_native_graph_links,
-                            )?;
-                            let stream = match open_pipewire_point(
-                                &self.paths,
-                                Some(single_topo.sink_name()),
-                                true,
                                 self.policy,
                                 self.timing,
                                 multi.storage_budget(),
                                 false,
-                            ) {
-                                Ok(s) => s,
-                                Err(err) => {
-                                    single_topo.shutdown();
-                                    return Err(err);
-                                }
-                            };
+                            )?;
                             single_topo.set_exit_callback(stream.target_exit_drain_callback());
                             let fmt = stream.format().clone();
                             new_slot_active[new_idx] = true;
@@ -1963,13 +2070,15 @@ impl PlatformManager {
         }
     }
 
-    fn is_linux_root_alive(target: &CaptureTarget) -> bool {
+    fn linux_root_exited(target: &CaptureTarget) -> bool {
         let Some(root_pid) = target.pid() else {
-            return false;
+            return true;
         };
         let expected_gen = target.process_start_time().unwrap_or(0);
-        inspect_process_in_proc_root(Path::new("/proc"), root_pid)
-            .is_ok_and(|(stat, _)| expected_gen == 0 || stat.starttime_ticks == expected_gen)
+        root_exit_confirmed(
+            inspect_process_stat_only_in_proc_root(Path::new("/proc"), root_pid),
+            expected_gen,
+        )
     }
 
     fn finish_eof_slot(
@@ -2203,7 +2312,7 @@ impl PlatformManager {
                 if live_count == 0 {
                     let next_state = if manager_stopped {
                         ParticipationState::Exited
-                    } else if !Self::is_linux_root_alive(target) {
+                    } else if Self::linux_root_exited(target) {
                         if matches!(target.on_root_exit(), OnRootExit::Wait { .. }) {
                             ParticipationState::WaitingRelaunch
                         } else {
@@ -2410,7 +2519,7 @@ impl PlatformManager {
                                     .as_ref()
                                     .is_none_or(|r| r.buffered_frames() == 0)
                         });
-                    if all_eof && (manager_stopped || !Self::is_linux_root_alive(target)) {
+                    if all_eof && (manager_stopped || Self::linux_root_exited(target)) {
                         Self::finish_eof_slot(multi, req_ref, manager_stopped, t_idx);
                     } else {
                         let _ = multi.set_input_state(t_idx, ParticipationState::Idle);

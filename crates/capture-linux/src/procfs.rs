@@ -256,6 +256,44 @@ pub fn inspect_process_cgroup_app_id(proc_root: &Path, pid: u32) -> Option<Strin
     extract_cgroup_app_id(&text)
 }
 
+fn stat_error(error: std::io::Error) -> CapabilityError {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => CapabilityError::NoSuchProcess,
+        std::io::ErrorKind::PermissionDenied => CapabilityError::PermissionDenied,
+        _ => CapabilityError::InvalidTarget,
+    }
+}
+
+// A failed inspection is not proof of exit and must not authorize attachment.
+pub(crate) fn root_exit_confirmed(
+    stat: Result<ProcStatRecord, CapabilityError>,
+    expected_generation: u64,
+) -> bool {
+    match stat {
+        Ok(record) => expected_generation != 0 && record.starttime_ticks != expected_generation,
+        Err(CapabilityError::NoSuchProcess | CapabilityError::PidReused) => true,
+        Err(_) => false,
+    }
+}
+
+/// Inspect `(pid, ppid, starttime_ticks)` from `/proc/<pid>/stat` only, skipping `exe`/`cmdline`
+/// filesystem syscalls on latency-critical validation paths.
+pub fn inspect_process_stat_only_in_proc_root(
+    proc_root: &Path,
+    pid: u32,
+) -> Result<ProcStatRecord, CapabilityError> {
+    if pid == 0 {
+        return Err(CapabilityError::InvalidTarget);
+    }
+    let stat_path = proc_root.join(pid.to_string()).join("stat");
+    let stat_text = std::fs::read_to_string(stat_path).map_err(stat_error)?;
+    let record = parse_proc_stat_line(&stat_text)?;
+    if record.pid != pid {
+        return Err(CapabilityError::InvalidTarget);
+    }
+    Ok(record)
+}
+
 /// Inspect `(pid, starttime_ticks)` from `/proc/<pid>/stat` and resolve effective executable/script path.
 pub fn inspect_process_in_proc_root(
     proc_root: &Path,
@@ -265,8 +303,7 @@ pub fn inspect_process_in_proc_root(
         return Err(CapabilityError::InvalidTarget);
     }
     let pid_dir = proc_root.join(pid.to_string());
-    let stat_text = std::fs::read_to_string(pid_dir.join("stat"))
-        .map_err(|_| CapabilityError::NoSuchProcess)?;
+    let stat_text = std::fs::read_to_string(pid_dir.join("stat")).map_err(stat_error)?;
     let mut record = parse_proc_stat_line(&stat_text)?;
     if record.pid != pid {
         return Err(CapabilityError::InvalidTarget);
@@ -361,6 +398,30 @@ pub fn pid_belongs_to_target(
     }
 }
 
+/// Populate `cache` with `/proc/<pid>/stat` records along `start_pid`'s `ppid` ancestry chain up to
+/// `PID 1` (bounded to 64 hops), avoiding full `/proc` directory scans when checking a small set
+/// of candidate audio client PIDs.
+pub fn populate_ancestry_chain_in_proc_root(
+    proc_root: &Path,
+    start_pid: u32,
+    cache: &mut BTreeMap<u32, ProcStatRecord>,
+) {
+    let mut cur = start_pid;
+    let mut hops = 0usize;
+    while cur > 1 && hops < 64 && !cache.contains_key(&cur) {
+        let Ok(rec) = inspect_process_stat_only_in_proc_root(proc_root, cur) else {
+            break;
+        };
+        let next_ppid = rec.ppid;
+        cache.insert(cur, rec);
+        if next_ppid <= 1 || next_ppid == cur {
+            break;
+        }
+        cur = next_ppid;
+        hops += 1;
+    }
+}
+
 /// Enumerate `/proc/<pid>/stat` records only (without resolving `exe`/`cmdline` symlinks),
 /// optimized for fast `pid_belongs_to_target` ancestry checks.
 pub fn collect_proc_stat_table(
@@ -417,6 +478,36 @@ pub fn collect_proc_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_absence_or_generation_change_confirms_root_exit() {
+        use std::io::ErrorKind;
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::Interrupted,
+            ErrorKind::InvalidData,
+        ] {
+            assert!(!root_exit_confirmed(Err(stat_error(kind.into())), 42));
+        }
+        assert_eq!(
+            stat_error(ErrorKind::PermissionDenied.into()),
+            CapabilityError::PermissionDenied
+        );
+        assert!(root_exit_confirmed(
+            Err(stat_error(ErrorKind::NotFound.into())),
+            42
+        ));
+        let record = ProcStatRecord {
+            pid: 1,
+            comm: "demo".into(),
+            state: 'S',
+            ppid: 0,
+            starttime_ticks: 42,
+        };
+        assert!(!root_exit_confirmed(Ok(record.clone()), 0));
+        assert!(!root_exit_confirmed(Ok(record.clone()), 42));
+        assert!(root_exit_confirmed(Ok(record), 41));
+    }
 
     #[test]
     fn parse_proc_stat_handles_spaces_and_parens_in_comm_and_rejects_zombies() {

@@ -176,7 +176,14 @@ mod imp {
     pub fn collect_pipewire_graph(
         paths: &LinuxClientPaths,
     ) -> Result<PipeWireGraphSnapshot, CapabilityError> {
-        let lib = PipeWireLibrary::load(paths).map_err(|err| {
+        collect_pipewire_graph_ext(paths, true)
+    }
+
+    pub fn collect_pipewire_graph_ext(
+        paths: &LinuxClientPaths,
+        include_streams: bool,
+    ) -> Result<PipeWireGraphSnapshot, CapabilityError> {
+        let lib = PipeWireLibrary::load_shared(paths).map_err(|err| {
             err.into_capability_error(BackendId::PipeWire, paths.pipewire_min_version)
         })?;
 
@@ -196,6 +203,7 @@ mod imp {
             sync_seq: c_int,
             phase: u8,
             failed: bool,
+            include_streams: bool,
             metadata_default_sink: Option<String>,
             metadata_default_source: Option<String>,
             sinks: Vec<(u32, String, Option<String>)>,
@@ -333,7 +341,7 @@ mod imp {
             unsafe {
                 let st = &mut *(data as *mut PwSnapState<'_>);
                 if id == 0 && seq == st.sync_seq {
-                    if st.phase == 0 {
+                    if st.phase == 0 && !st.bound_proxies.is_empty() {
                         st.phase = 1;
                         st.sync_seq = st.lib.core_sync(st.core, 0, 2);
                     } else {
@@ -380,7 +388,7 @@ mod imp {
                     return;
                 };
                 match type_str {
-                    "PipeWire:Interface:Client" => {
+                    "PipeWire:Interface:Client" if st.include_streams => {
                         if let Some(pid_txt) = SpaDict::lookup(props, "application.process.id")
                             && let Ok(pid) = pid_txt.trim().parse::<u32>()
                         {
@@ -429,7 +437,7 @@ mod imp {
                             {
                                 st.sources.push((id, name, node_desc));
                             }
-                        } else if media_class == "Stream/Output/Audio" {
+                        } else if st.include_streams && media_class == "Stream/Output/Audio" {
                             let client_id = SpaDict::lookup(props, "client.id")
                                 .and_then(|s| s.trim().parse::<u32>().ok());
                             let app_pid = SpaDict::lookup(props, "application.process.id")
@@ -459,7 +467,7 @@ mod imp {
                             }
                         }
                     }
-                    "PipeWire:Interface:Port" => {
+                    "PipeWire:Interface:Port" if st.include_streams => {
                         let Some(node_id) = SpaDict::lookup(props, "node.id")
                             .and_then(|s| s.trim().parse::<u32>().ok())
                         else {
@@ -476,7 +484,7 @@ mod imp {
                             }
                         }
                     }
-                    "PipeWire:Interface:Link" => {
+                    "PipeWire:Interface:Link" if st.include_streams => {
                         let out_node = SpaDict::lookup(props, "link.output.node")
                             .and_then(|s| s.trim().parse::<u32>().ok());
                         let out_port = SpaDict::lookup(props, "link.output.port")
@@ -553,6 +561,7 @@ mod imp {
                 sync_seq: 0,
                 phase: 0,
                 failed: false,
+                include_streams,
                 metadata_default_sink: None,
                 metadata_default_source: None,
                 sinks: Vec::new(),
@@ -604,10 +613,20 @@ mod imp {
                 return Err(CapabilityError::ServerUnavailable);
             }
 
-            let pa_probe = probe_pulse_server(paths).ok();
-            let default_sink_name = state
+            let meta_sink = state
                 .metadata_default_sink
-                .filter(|meta_name| state.sinks.iter().any(|(_, n, _)| n == meta_name))
+                .filter(|meta_name| state.sinks.iter().any(|(_, n, _)| n == meta_name));
+            let meta_source = state
+                .metadata_default_source
+                .filter(|meta_name| state.sources.iter().any(|(_, n, _)| n == meta_name));
+            let pa_probe = if (meta_sink.is_none() && state.sinks.len() > 1)
+                || (meta_source.is_none() && state.sources.len() > 1)
+            {
+                probe_pulse_server(paths).ok()
+            } else {
+                None
+            };
+            let default_sink_name = meta_sink
                 .or_else(|| {
                     pa_probe
                         .as_ref()
@@ -615,9 +634,7 @@ mod imp {
                         .filter(|pa_name| state.sinks.iter().any(|(_, n, _)| n == pa_name))
                 })
                 .or_else(|| state.sinks.first().map(|(_, name, _)| name.clone()));
-            let default_source_name = state
-                .metadata_default_source
-                .filter(|meta_name| state.sources.iter().any(|(_, n, _)| n == meta_name))
+            let default_source_name = meta_source
                 .or_else(|| {
                     pa_probe
                         .and_then(|p| p.default_source_name)
@@ -664,7 +681,7 @@ mod imp {
     pub fn query_pipewire_defaults_only(
         paths: &LinuxClientPaths,
     ) -> Result<(Option<String>, Option<String>), CapabilityError> {
-        let lib = PipeWireLibrary::load(paths).map_err(|err| {
+        let lib = PipeWireLibrary::load_shared(paths).map_err(|err| {
             err.into_capability_error(BackendId::PipeWire, paths.pipewire_min_version)
         })?;
 
@@ -909,10 +926,20 @@ mod imp {
                 return Err(CapabilityError::ServerUnavailable);
             }
 
-            let pa_probe = probe_pulse_server(paths).ok();
-            let default_sink_name = state
+            let meta_sink = state
                 .metadata_default_sink
-                .filter(|meta_name| state.sinks.iter().any(|n| n == meta_name))
+                .filter(|meta_name| state.sinks.iter().any(|n| n == meta_name));
+            let meta_source = state
+                .metadata_default_source
+                .filter(|meta_name| state.sources.iter().any(|n| n == meta_name));
+            let pa_probe = if (meta_sink.is_none() && state.sinks.len() > 1)
+                || (meta_source.is_none() && state.sources.len() > 1)
+            {
+                probe_pulse_server(paths).ok()
+            } else {
+                None
+            };
+            let default_sink_name = meta_sink
                 .or_else(|| {
                     pa_probe
                         .as_ref()
@@ -920,9 +947,7 @@ mod imp {
                         .filter(|pa_name| state.sinks.iter().any(|n| n == pa_name))
                 })
                 .or_else(|| state.sinks.first().cloned());
-            let default_source_name = state
-                .metadata_default_source
-                .filter(|meta_name| state.sources.iter().any(|n| n == meta_name))
+            let default_source_name = meta_source
                 .or_else(|| {
                     pa_probe
                         .and_then(|p| p.default_source_name)
@@ -944,7 +969,14 @@ mod imp {
     pub fn collect_pulse_full_state(
         paths: &LinuxClientPaths,
     ) -> Result<PulseAudioFullStateSnapshot, CapabilityError> {
-        let lib = PulseLibrary::load(paths).map_err(|err| {
+        collect_pulse_full_state_ext(paths, true)
+    }
+
+    pub fn collect_pulse_full_state_ext(
+        paths: &LinuxClientPaths,
+        include_streams: bool,
+    ) -> Result<PulseAudioFullStateSnapshot, CapabilityError> {
+        let lib = PulseLibrary::load_shared(paths).map_err(|err| {
             err.into_capability_error(BackendId::PulseAudio, paths.pulse_min_version)
         })?;
 
@@ -1176,7 +1208,11 @@ mod imp {
                 sources: Vec::new(),
                 client_pids: BTreeMap::new(),
                 sink_inputs: Vec::new(),
-                pending_ops: std::sync::atomic::AtomicUsize::new(5),
+                pending_ops: std::sync::atomic::AtomicUsize::new(if include_streams {
+                    5
+                } else {
+                    3
+                }),
             });
             let st_ptr: *mut c_void = (&mut *st as *mut PulseState).cast();
             (lib.pa_context_set_state_callback)(ctx, Some(on_ctx_state), st_ptr);
@@ -1219,9 +1255,18 @@ mod imp {
             let op1 = (lib.pa_context_get_server_info)(ctx, Some(on_server_info), st_ptr);
             let op2 = (lib.pa_context_get_sink_info_list)(ctx, Some(on_sink_info), st_ptr);
             let op3 = (lib.pa_context_get_source_info_list)(ctx, Some(on_source_info), st_ptr);
-            let op4 = (lib.pa_context_get_client_info_list)(ctx, Some(on_client_info), st_ptr);
-            let op5 =
-                (lib.pa_context_get_sink_input_info_list)(ctx, Some(on_sink_input_info), st_ptr);
+            let (op4, op5) = if include_streams {
+                (
+                    (lib.pa_context_get_client_info_list)(ctx, Some(on_client_info), st_ptr),
+                    (lib.pa_context_get_sink_input_info_list)(
+                        ctx,
+                        Some(on_sink_input_info),
+                        st_ptr,
+                    ),
+                )
+            } else {
+                (std::ptr::null_mut(), std::ptr::null_mut())
+            };
             while st.pending_ops.load(std::sync::atomic::Ordering::SeqCst) > 0 {
                 (lib.pa_threaded_mainloop_wait)(mainloop);
             }
@@ -1311,7 +1356,7 @@ mod imp {
         include_stream_events: bool,
         watch_sources: bool,
     ) -> Option<JoinHandle<()>> {
-        let lib = PulseLibrary::load(paths).ok()?;
+        let lib = PulseLibrary::load_shared(paths).ok()?;
         Some(thread::spawn(move || {
             const PA_SUB_MASK_SINK_AND_SERVER: c_int = 0x0081;
             const PA_SUB_MASK_SOURCE_AND_SERVER: c_int = 0x0082;
@@ -1505,7 +1550,7 @@ mod imp {
         wake: Option<Arc<crate::core::stream_runtime::SessionNotifier>>,
         stop: Arc<AtomicBool>,
     ) -> Option<JoinHandle<()>> {
-        let lib = PulseLibrary::load(paths).ok()?;
+        let lib = PulseLibrary::load_shared(paths).ok()?;
         let (sub_ready_tx, sub_ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let handle = thread::spawn(move || {
             const PA_SUBSCRIPTION_MASK_SINK_INPUT: c_int = 0x0004;
@@ -1673,10 +1718,10 @@ mod imp {
 
 #[cfg(target_os = "linux")]
 pub use imp::{
-    collect_pipewire_graph, collect_pulse_full_state, collect_pulse_state,
-    query_pipewire_default_sink_only, query_pipewire_defaults_only,
-    spawn_pulse_new_sink_input_watcher, spawn_pulse_server_event_listener,
-    spawn_pulse_server_event_listener_ext,
+    collect_pipewire_graph, collect_pipewire_graph_ext, collect_pulse_full_state,
+    collect_pulse_full_state_ext, collect_pulse_state, query_pipewire_default_sink_only,
+    query_pipewire_defaults_only, spawn_pulse_new_sink_input_watcher,
+    spawn_pulse_server_event_listener, spawn_pulse_server_event_listener_ext,
 };
 
 #[cfg(not(target_os = "linux"))]
@@ -1740,6 +1785,14 @@ pub fn query_pipewire_defaults_only(
 pub fn collect_pipewire_graph(
     paths: &LinuxClientPaths,
 ) -> Result<PipeWireGraphSnapshot, CapabilityError> {
+    collect_pipewire_graph_ext(paths, true)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn collect_pipewire_graph_ext(
+    paths: &LinuxClientPaths,
+    _include_streams: bool,
+) -> Result<PipeWireGraphSnapshot, CapabilityError> {
     Err(
         crate::loader::ClientLoadError::LibraryAbsent(paths.pipewire_so.clone())
             .into_capability_error(BackendId::PipeWire, paths.pipewire_min_version),
@@ -1759,6 +1812,14 @@ pub fn collect_pulse_state(
 #[cfg(not(target_os = "linux"))]
 pub fn collect_pulse_full_state(
     paths: &LinuxClientPaths,
+) -> Result<PulseAudioFullStateSnapshot, CapabilityError> {
+    collect_pulse_full_state_ext(paths, true)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn collect_pulse_full_state_ext(
+    paths: &LinuxClientPaths,
+    _include_streams: bool,
 ) -> Result<PulseAudioFullStateSnapshot, CapabilityError> {
     Err(
         crate::loader::ClientLoadError::LibraryAbsent(paths.pulse_so.clone())
@@ -1794,7 +1855,21 @@ pub fn collect_linux_backend_inventory_with_paths(
     paths: &LinuxClientPaths,
     backends: &Backends,
 ) -> Result<BackendRawInventory, CapabilityError> {
-    let proc_table = collect_proc_table(Path::new("/proc"))?;
+    collect_linux_backend_inventory_ext(paths, backends, true)
+}
+
+/// Collect Linux backend inventory, skipping `/proc` and stream/client queries when
+/// `include_processes` is `false` (endpoint-only discovery).
+pub fn collect_linux_backend_inventory_ext(
+    paths: &LinuxClientPaths,
+    backends: &Backends,
+    include_processes: bool,
+) -> Result<BackendRawInventory, CapabilityError> {
+    let proc_table = if include_processes {
+        collect_proc_table(Path::new("/proc"))?
+    } else {
+        BTreeMap::new()
+    };
     let mut backend_devices = Vec::new();
     let mut pid_audio: BTreeMap<u32, bool> = BTreeMap::new();
     let mut pw_pids: Option<BTreeMap<u32, bool>> = None;
@@ -1805,7 +1880,7 @@ pub fn collect_linux_backend_inventory_with_paths(
 
     for &backend in backends.for_os(PlatformOs::Linux) {
         match backend {
-            BackendId::PipeWire => match collect_pipewire_graph(paths) {
+            BackendId::PipeWire => match collect_pipewire_graph_ext(paths, include_processes) {
                 Ok(graph) => {
                     active_backends_ok.push(BackendId::PipeWire);
                     let mut this_pw_pids: BTreeMap<u32, bool> = BTreeMap::new();
@@ -1856,7 +1931,7 @@ pub fn collect_linux_backend_inventory_with_paths(
                     last_err = err;
                 }
             },
-            BackendId::PulseAudio => match collect_pulse_full_state(paths) {
+            BackendId::PulseAudio => match collect_pulse_full_state_ext(paths, include_processes) {
                 Ok((pa_devs, pa_sources, pa_pid_map, _inputs)) => {
                     active_backends_ok.push(BackendId::PulseAudio);
                     for d in &pa_devs {
@@ -2149,17 +2224,29 @@ impl DiscoveryBackend for PlatformDiscovery {
     }
 
     fn default_output_device_id(&self) -> Result<Option<Arc<str>>, CapabilityError> {
-        if !self.is_watcher_running() {
-            self.refresh_once()?;
+        if self.is_watcher_running() {
+            return Ok(self.service.default_output_device_id());
         }
-        Ok(self.service.default_output_device_id())
+        let mut query =
+            DiscoveryQuery::all_for_os(PlatformOs::Linux).with_backends(self.backends.clone());
+        query.include_applications = false;
+        query.include_processes = false;
+        query.include_output_devices = true;
+        query.include_input_devices = false;
+        Ok(self.discover_query(&query)?.default_output_device_id)
     }
 
     fn default_input_device_id(&self) -> Result<Option<Arc<str>>, CapabilityError> {
-        if !self.is_watcher_running() {
-            self.refresh_once()?;
+        if self.is_watcher_running() {
+            return Ok(self.service.default_input_device_id());
         }
-        Ok(self.service.default_input_device_id())
+        let mut query =
+            DiscoveryQuery::all_for_os(PlatformOs::Linux).with_backends(self.backends.clone());
+        query.include_applications = false;
+        query.include_processes = false;
+        query.include_output_devices = false;
+        query.include_input_devices = true;
+        Ok(self.discover_query(&query)?.default_input_device_id)
     }
 
     fn process(
@@ -2176,13 +2263,25 @@ impl DiscoveryBackend for PlatformDiscovery {
 
     fn discover_query(&self, query: &DiscoveryQuery) -> Result<TargetCatalog, CapabilityError> {
         query.backends.validate()?;
-        let inv = collect_linux_backend_inventory_with_paths(&self.paths, &query.backends)?;
-        self.service
-            .update_backend_inventory(inv, query)
-            .map_err(CapabilityError::from)?;
-        self.service
-            .discover_query(query)
+        let need_procs = query.include_applications
+            || query.include_processes
+            || self.service.active_subscriber_count() > 0;
+        let inv = collect_linux_backend_inventory_ext(&self.paths, &query.backends, need_procs)?;
+        if need_procs {
+            self.service
+                .update_backend_inventory(inv, query)
+                .map_err(CapabilityError::from)?;
+            self.service
+                .discover_query(query)
+                .map_err(CapabilityError::from)
+        } else {
+            crate::core::discovery::build_catalog_from_backend_inventory(
+                &inv,
+                query,
+                self.service.current_revision(),
+            )
             .map_err(CapabilityError::from)
+        }
     }
 
     fn subscribe(
@@ -2215,6 +2314,8 @@ struct DefaultEndpointObserverState {
     ref_count: usize,
     latest_pw_endpoint: Arc<Mutex<Option<String>>>,
     latest_pa_endpoint: Arc<Mutex<Option<String>>>,
+    watch_pw: Arc<AtomicBool>,
+    watch_pa: Arc<AtomicBool>,
     worker: Option<WatcherWorker>,
 }
 
@@ -2228,6 +2329,8 @@ fn linux_observer_state() -> &'static Mutex<DefaultEndpointObserverState> {
             ref_count: 0,
             latest_pw_endpoint: Arc::new(Mutex::new(None)),
             latest_pa_endpoint: Arc::new(Mutex::new(None)),
+            watch_pw: Arc::new(AtomicBool::new(false)),
+            watch_pa: Arc::new(AtomicBool::new(false)),
             worker: None,
         })
     })
@@ -2239,6 +2342,8 @@ fn linux_source_observer_state() -> &'static Mutex<DefaultEndpointObserverState>
             ref_count: 0,
             latest_pw_endpoint: Arc::new(Mutex::new(None)),
             latest_pa_endpoint: Arc::new(Mutex::new(None)),
+            watch_pw: Arc::new(AtomicBool::new(false)),
+            watch_pa: Arc::new(AtomicBool::new(false)),
             worker: None,
         })
     })
@@ -2282,12 +2387,38 @@ pub struct PlatformDefaultOutputObserver {
 
 impl PlatformDefaultOutputObserver {
     pub(crate) fn acquire_for_backend(backend: Option<BackendId>, paths: LinuxClientPaths) -> Self {
+        Self::acquire_for_backend_with_initial(backend, None, paths)
+    }
+
+    pub(crate) fn acquire_for_backend_with_initial(
+        backend: Option<BackendId>,
+        initial_id: Option<String>,
+        paths: LinuxClientPaths,
+    ) -> Self {
+        let want_pw = matches!(backend, Some(BackendId::PipeWire) | None);
+        let want_pa = matches!(backend, Some(BackendId::PulseAudio) | None);
         let mut guard = linux_observer_state()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if guard.ref_count == 0 {
-            let init_pw = query_linux_default_sink_now(BackendId::PipeWire, &paths);
-            let init_pa = query_linux_default_sink_now(BackendId::PulseAudio, &paths);
+            guard.watch_pw.store(want_pw, SeqCst);
+            guard.watch_pa.store(want_pa, SeqCst);
+            let init_pw = if want_pw {
+                initial_id
+                    .clone()
+                    .or_else(|| query_linux_default_sink_now(BackendId::PipeWire, &paths))
+            } else {
+                None
+            };
+            let init_pa = if want_pa {
+                if backend == Some(BackendId::PulseAudio) && initial_id.is_some() {
+                    initial_id
+                } else {
+                    query_linux_default_sink_now(BackendId::PulseAudio, &paths)
+                }
+            } else {
+                None
+            };
             *guard
                 .latest_pw_endpoint
                 .lock()
@@ -2301,24 +2432,34 @@ impl PlatformDefaultOutputObserver {
             let stop_bg = stop.clone();
             let pw_bg = guard.latest_pw_endpoint.clone();
             let pa_bg = guard.latest_pa_endpoint.clone();
+            let watch_pw_bg = guard.watch_pw.clone();
+            let watch_pa_bg = guard.watch_pa.clone();
             let join = thread::spawn(move || {
                 let dirty = Arc::new(AtomicBool::new(false));
-                let sub_handle = spawn_pulse_server_event_listener(
-                    &paths,
-                    pa_bg.clone(),
-                    dirty.clone(),
-                    thread::current(),
-                    stop_bg.clone(),
-                    false,
-                );
-                let has_event_sub = sub_handle.is_some();
+                let mut sub_handle: Option<JoinHandle<()>> = None;
                 while !stop_bg.load(SeqCst) {
+                    let do_pw = watch_pw_bg.load(SeqCst);
+                    let do_pa = watch_pa_bg.load(SeqCst);
+                    if do_pa && sub_handle.is_none() {
+                        sub_handle = spawn_pulse_server_event_listener(
+                            &paths,
+                            pa_bg.clone(),
+                            dirty.clone(),
+                            thread::current(),
+                            stop_bg.clone(),
+                            false,
+                        );
+                    }
+                    let has_event_sub = sub_handle.is_some();
                     if dirty.swap(false, SeqCst) || !has_event_sub {
-                        if let Some(pw) = query_linux_default_sink_now(BackendId::PipeWire, &paths)
+                        if do_pw
+                            && let Some(pw) =
+                                query_linux_default_sink_now(BackendId::PipeWire, &paths)
                         {
                             *pw_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(pw);
                         }
-                        if !has_event_sub
+                        if do_pa
+                            && !has_event_sub
                             && let Some(pa) =
                                 query_linux_default_sink_now(BackendId::PulseAudio, &paths)
                         {
@@ -2326,10 +2467,10 @@ impl PlatformDefaultOutputObserver {
                         }
                     }
                     if !dirty.load(SeqCst) && !stop_bg.load(SeqCst) {
-                        if has_event_sub {
+                        if has_event_sub && !do_pw {
                             thread::park();
                         } else {
-                            thread::park_timeout(Duration::from_millis(500));
+                            thread::park_timeout(Duration::from_millis(300));
                         }
                     }
                 }
@@ -2342,6 +2483,40 @@ impl PlatformDefaultOutputObserver {
                 stop,
                 join: Some(join),
             });
+        } else {
+            let mut wake_worker = false;
+            if want_pw && !guard.watch_pw.swap(true, SeqCst) {
+                let init_pw = initial_id
+                    .clone()
+                    .or_else(|| query_linux_default_sink_now(BackendId::PipeWire, &paths));
+                if init_pw.is_some() {
+                    *guard
+                        .latest_pw_endpoint
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = init_pw;
+                }
+                wake_worker = true;
+            }
+            if want_pa && !guard.watch_pa.swap(true, SeqCst) {
+                let init_pa = if backend == Some(BackendId::PulseAudio) && initial_id.is_some() {
+                    initial_id
+                } else {
+                    query_linux_default_sink_now(BackendId::PulseAudio, &paths)
+                };
+                if init_pa.is_some() {
+                    *guard
+                        .latest_pa_endpoint
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = init_pa;
+                }
+                wake_worker = true;
+            }
+            if wake_worker
+                && let Some(ref w) = guard.worker
+                && let Some(ref j) = w.join
+            {
+                j.thread().unpark();
+            }
         }
         guard.ref_count += 1;
         Self {
@@ -2415,12 +2590,38 @@ pub struct PlatformDefaultInputObserver {
 
 impl PlatformDefaultInputObserver {
     pub(crate) fn acquire_for_backend(backend: Option<BackendId>, paths: LinuxClientPaths) -> Self {
+        Self::acquire_for_backend_with_initial(backend, None, paths)
+    }
+
+    pub(crate) fn acquire_for_backend_with_initial(
+        backend: Option<BackendId>,
+        initial_id: Option<String>,
+        paths: LinuxClientPaths,
+    ) -> Self {
+        let want_pw = matches!(backend, Some(BackendId::PipeWire) | None);
+        let want_pa = matches!(backend, Some(BackendId::PulseAudio) | None);
         let mut guard = linux_source_observer_state()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if guard.ref_count == 0 {
-            let init_pw = query_linux_default_source_now(BackendId::PipeWire, &paths);
-            let init_pa = query_linux_default_source_now(BackendId::PulseAudio, &paths);
+            guard.watch_pw.store(want_pw, SeqCst);
+            guard.watch_pa.store(want_pa, SeqCst);
+            let init_pw = if want_pw {
+                initial_id
+                    .clone()
+                    .or_else(|| query_linux_default_source_now(BackendId::PipeWire, &paths))
+            } else {
+                None
+            };
+            let init_pa = if want_pa {
+                if backend == Some(BackendId::PulseAudio) && initial_id.is_some() {
+                    initial_id
+                } else {
+                    query_linux_default_source_now(BackendId::PulseAudio, &paths)
+                }
+            } else {
+                None
+            };
             *guard
                 .latest_pw_endpoint
                 .lock()
@@ -2434,27 +2635,36 @@ impl PlatformDefaultInputObserver {
             let stop_bg = stop.clone();
             let pw_bg = guard.latest_pw_endpoint.clone();
             let pa_bg = guard.latest_pa_endpoint.clone();
+            let watch_pw_bg = guard.watch_pw.clone();
+            let watch_pa_bg = guard.watch_pa.clone();
             let join = thread::spawn(move || {
                 let dirty = Arc::new(AtomicBool::new(false));
-                let sub_handle = spawn_pulse_server_event_listener_ext(
-                    &paths,
-                    None,
-                    Some(pa_bg.clone()),
-                    dirty.clone(),
-                    thread::current(),
-                    stop_bg.clone(),
-                    false,
-                    true,
-                );
-                let has_event_sub = sub_handle.is_some();
+                let mut sub_handle: Option<JoinHandle<()>> = None;
                 while !stop_bg.load(SeqCst) {
+                    let do_pw = watch_pw_bg.load(SeqCst);
+                    let do_pa = watch_pa_bg.load(SeqCst);
+                    if do_pa && sub_handle.is_none() {
+                        sub_handle = spawn_pulse_server_event_listener_ext(
+                            &paths,
+                            None,
+                            Some(pa_bg.clone()),
+                            dirty.clone(),
+                            thread::current(),
+                            stop_bg.clone(),
+                            false,
+                            true,
+                        );
+                    }
+                    let has_event_sub = sub_handle.is_some();
                     if dirty.swap(false, SeqCst) || !has_event_sub {
-                        if let Some(pw) =
-                            query_linux_default_source_now(BackendId::PipeWire, &paths)
+                        if do_pw
+                            && let Some(pw) =
+                                query_linux_default_source_now(BackendId::PipeWire, &paths)
                         {
                             *pw_bg.lock().unwrap_or_else(|e| e.into_inner()) = Some(pw);
                         }
-                        if !has_event_sub
+                        if do_pa
+                            && !has_event_sub
                             && let Some(pa) =
                                 query_linux_default_source_now(BackendId::PulseAudio, &paths)
                         {
@@ -2462,10 +2672,10 @@ impl PlatformDefaultInputObserver {
                         }
                     }
                     if !dirty.load(SeqCst) && !stop_bg.load(SeqCst) {
-                        if has_event_sub {
+                        if has_event_sub && !do_pw {
                             thread::park();
                         } else {
-                            thread::park_timeout(Duration::from_millis(500));
+                            thread::park_timeout(Duration::from_millis(300));
                         }
                     }
                 }
@@ -2478,6 +2688,40 @@ impl PlatformDefaultInputObserver {
                 stop,
                 join: Some(join),
             });
+        } else {
+            let mut wake_worker = false;
+            if want_pw && !guard.watch_pw.swap(true, SeqCst) {
+                let init_pw = initial_id
+                    .clone()
+                    .or_else(|| query_linux_default_source_now(BackendId::PipeWire, &paths));
+                if init_pw.is_some() {
+                    *guard
+                        .latest_pw_endpoint
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = init_pw;
+                }
+                wake_worker = true;
+            }
+            if want_pa && !guard.watch_pa.swap(true, SeqCst) {
+                let init_pa = if backend == Some(BackendId::PulseAudio) && initial_id.is_some() {
+                    initial_id
+                } else {
+                    query_linux_default_source_now(BackendId::PulseAudio, &paths)
+                };
+                if init_pa.is_some() {
+                    *guard
+                        .latest_pa_endpoint
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()) = init_pa;
+                }
+                wake_worker = true;
+            }
+            if wake_worker
+                && let Some(ref w) = guard.worker
+                && let Some(ref j) = w.join
+            {
+                j.thread().unpark();
+            }
         }
         guard.ref_count += 1;
         Self {

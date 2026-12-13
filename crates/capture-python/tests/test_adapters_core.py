@@ -308,6 +308,69 @@ class AdapterCoreTests(unittest.TestCase):
             self.assertFalse(t.is_alive())
         self.assertEqual(errors, [])
 
+    def test_11_single_call_exact_960f_read_into_and_endpoint_only_discovery_query(self) -> None:
+        # 1. Verify multi-quantum 480f -> 960f exact block fills in 1 native read_into call,
+        # and PassThrough streams (is_software_mix=False) invoke input_handles() 0 times:
+        inner_mgr = cspa._synthetic_mixed_demo(
+            sample_format="f32",
+            clamp_f32=False,
+            silence_on_idle=False,
+            active_batches=4,  # 4 * 480 = 1920 frames
+        )
+        inner_mgr.stop(cspa.StopMode.DRAIN)
+
+        class _CountingPassThroughProxy:
+            is_software_mix = False
+
+            def __init__(self, delegate: cspa.ManagedStream) -> None:
+                self._d = delegate
+                self.read_into_calls = 0
+                self.input_handles_calls = 0
+
+            def input_handles(self):
+                self.input_handles_calls += 1
+                return self._d.input_handles()
+
+            def read_into(self, destination, frames: int, timeout_ms: int = 200, cancel=None):
+                self.read_into_calls += 1
+                return self._d.read_into(destination, frames=frames, timeout_ms=timeout_ms, cancel=cancel)
+
+        proxy = _CountingPassThroughProxy(inner_mgr)
+        ebuf = _core.ExactFrameBuffer(proxy, bytes_per_frame=8, sample_rate=48_000)  # type: ignore[arg-type]
+        dst = bytearray(960 * 8)
+        got1, ovf1 = ebuf.read_exact_into(memoryview(dst), 960, timeout_ms=50)
+        got2, ovf2 = ebuf.read_exact_into(memoryview(dst), 960, timeout_ms=50)
+        self.assertEqual((got1, ovf1), (960, False))
+        self.assertEqual((got2, ovf2), (960, False))
+        self.assertEqual(proxy.read_into_calls, 2, "each 960f exact read must complete in 1 native read_into call")
+        self.assertEqual(proxy.input_handles_calls, 0, "PassThrough must not synthesize input_handles() per read")
+
+        # 2. Verify DeviceIndexTable.from_service issues endpoint-only DiscoveryQuery:
+        svc = cspa.DiscoveryService(os=cspa.PlatformOs.LINUX)
+        svc.seed_demo_inventory()
+        recorded_queries: list[cspa.DiscoveryQuery] = []
+
+        class _SpyService:
+            os = svc.os
+
+            def discover_query(self, query: cspa.DiscoveryQuery) -> cspa.TargetCatalog:
+                recorded_queries.append(query)
+                return svc.discover_query(query)
+
+        tbl_spk_only = _core.DeviceIndexTable.from_service(
+            _SpyService(),  # type: ignore[arg-type]
+            include_inputs=False,
+            include_outputs=True,
+        )
+        self.assertEqual(len(recorded_queries), 1)
+        q = recorded_queries[0]
+        self.assertFalse(q.include_applications)
+        self.assertFalse(q.include_processes)
+        self.assertTrue(q.include_output_devices)
+        self.assertFalse(q.include_inputs)
+        self.assertEqual(len(tbl_spk_only.entries), 1)
+        self.assertTrue(tbl_spk_only.entries[0].is_loopback)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(AdapterCoreTests)

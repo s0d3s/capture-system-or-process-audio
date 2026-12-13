@@ -4,18 +4,17 @@ use crate::{
     capabilities::resolve_macos_plan_with_readiness,
     core::{
         manager::{
-            BoundaryKind, InputStatusHandle, ManagerError, MultiInputManager,
-            NativeTreeMixTopology, PassThroughStage, SessionBoundary, StorageBudget,
-            default_block_frames_for_rate,
+            BoundaryKind, InputStatusHandle, ManagerError, MultiInputManager, PassThroughStage,
+            SessionBoundary, StorageBudget, default_block_frames_for_rate,
         },
         ordering::{self, Failure, Overflow, Stop},
-        planner::{CapturePlanReport, CaptureRequest},
+        planner::{CapturePlanReport, CaptureRequest, candidate_backends_for_target},
         reads::{Cancellation, PartialReason, ReadError, ReadResult},
         routing::RouteRollbackGuard,
         schema::{
             BackendId, ByteOrder, CaptureTarget, Channel, CombineResolution, DefaultDeviceMode,
             Format, Layout, MembershipDescriptor, MixedBlockMetadata, OnFormatChange, OnRootExit,
-            ParticipationState, SampleType, TargetKind,
+            ParticipationState, PlatformOs, SampleType, TargetKind,
         },
         stream_runtime::{CallerWait, EndReason, SessionSubscription},
         traits::{
@@ -26,13 +25,14 @@ use crate::{
     coreaudio_stream::{
         MAX_FRAMES_PER_SLOT, PlatformTopologyController,
         open_coreaudio_input_point_with_auth_override, open_coreaudio_tap_point,
-        reconcile_target_audio_objects, start_coreaudio_topology_controller,
+        prepare_coreaudio_topology_open,
     },
     discovery::{
-        PlatformDefaultInputObserver, PlatformDefaultOutputObserver,
-        query_macos_default_input_uid_now, query_macos_default_output_uid_now,
+        PlatformDefaultInputObserver, PlatformDefaultOutputObserver, has_public_macos_input_device,
+        has_public_macos_output_device, query_macos_default_input_uid_now,
+        query_macos_default_output_uid_now,
     },
-    proc_info::{inspect_bsd_process, inspect_process_executable},
+    proc_info::{inspect_bsd_process, inspect_bsd_process_with_path, inspect_process_executable},
     sck_stream::{PlatformStream, open_sck_app_point},
 };
 use std::collections::BTreeMap;
@@ -99,21 +99,81 @@ type MacReadinessTuple = (
     Result<(), CapabilityError>,
 );
 
-fn probe_macos_readiness() -> MacReadinessTuple {
+fn probe_macos_readiness_for_request(
+    request: &CaptureRequest,
+    default_out_uid: Option<&str>,
+    default_in_uid: Option<&str>,
+) -> MacReadinessTuple {
+    let mac_backends = request.backends().for_os(PlatformOs::MacOs);
+    let mut may_use_ca_tap = false;
+    let mut may_use_ca_in = false;
+    let mut may_use_sck = false;
+    for target in request.targets() {
+        if let Ok(cands) = candidate_backends_for_target(PlatformOs::MacOs, mac_backends, target) {
+            for b in cands {
+                match b {
+                    BackendId::CoreAudio => {
+                        if matches!(
+                            target.kind(),
+                            TargetKind::DefaultInput | TargetKind::InputDevice
+                        ) {
+                            may_use_ca_in = true;
+                        } else {
+                            may_use_ca_tap = true;
+                        }
+                    }
+                    BackendId::ScreenCaptureKit => {
+                        may_use_sck = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     #[cfg(target_os = "macos")]
     {
         let os_ver = crate::native_bridge::os_version();
-        let ca_tap = crate::native_bridge::list_coreaudio_output_devices().map(|_| ());
-        let ca_in = crate::native_bridge::list_coreaudio_input_devices().map(|_| ());
-        let sck = if crate::native_bridge::sck_preflight_granted() {
-            Ok(())
+        let ca_tap = if may_use_ca_tap {
+            if default_out_uid.is_some() {
+                Ok(())
+            } else {
+                has_public_macos_output_device()
+            }
         } else {
-            Err(CapabilityError::PermissionDenied)
+            Err(CapabilityError::ServerUnavailable)
+        };
+        let ca_in = if may_use_ca_in {
+            if default_in_uid.is_some() {
+                Ok(())
+            } else {
+                has_public_macos_input_device()
+            }
+        } else {
+            Err(CapabilityError::ServerUnavailable)
+        };
+        let sck = if may_use_sck {
+            if crate::native_bridge::sck_preflight_granted() {
+                Ok(())
+            } else {
+                Err(CapabilityError::PermissionDenied)
+            }
+        } else {
+            Err(CapabilityError::ServerUnavailable)
         };
         (os_ver, ca_tap, ca_in, sck)
     }
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = (
+            may_use_ca_tap,
+            may_use_ca_in,
+            may_use_sck,
+            default_out_uid,
+            default_in_uid,
+            has_public_macos_output_device,
+            has_public_macos_input_device,
+        );
         (
             (15, 7, 9),
             Err(CapabilityError::ServerUnavailable),
@@ -134,7 +194,7 @@ fn validate_macos_process_targets(targets: &[CaptureTarget]) -> Result<(), Capab
             let expected_gen = target
                 .process_start_time()
                 .ok_or(CapabilityError::InvalidTarget)?;
-            let rec = inspect_bsd_process(pid)?;
+            let rec = inspect_bsd_process_with_path(pid, false)?;
             if expected_gen != 0 && rec.start_time_us != expected_gen {
                 return Err(CapabilityError::PidReused);
             }
@@ -262,34 +322,22 @@ fn open_single_mac_target_stream(
             Ok((PlatformStream::CoreAudioInput(stream), None))
         }
         (BackendId::CoreAudio, TargetKind::Process | TargetKind::Application) => {
-            let mut tmp_topo = NativeTreeMixTopology::new(max_native_graph_links.clamp(1, 256))
-                .map_err(|_| CapabilityError::CapacityExceeded)?;
-            let initial_objs =
-                reconcile_target_audio_objects(std::slice::from_ref(&lowered), &mut tmp_topo)?;
+            let prepared =
+                prepare_coreaudio_topology_open(vec![lowered.clone()], max_native_graph_links)?;
+            let initial_objs = prepared.initial_objects().to_vec();
             let root_id = lowered.process_identity();
             let stream = open_coreaudio_tap_point(
                 initial_objs,
                 true,
                 root_id,
-                None,
+                default_out_uid.map(str::to_owned),
                 false,
                 overflow,
                 timing,
                 budget,
                 observed,
             )?;
-            let single_topo = match start_coreaudio_topology_controller(
-                vec![lowered],
-                max_native_graph_links,
-                &stream,
-            ) {
-                Ok(t) => t,
-                Err(err) => {
-                    stream.stop(Stop::Abort);
-                    let _ = stream.wait_cleanup(Duration::from_millis(500));
-                    return Err(err);
-                }
-            };
+            let single_topo = prepared.start(&stream);
             Ok((PlatformStream::CoreAudio(stream), Some(single_topo)))
         }
         (BackendId::ScreenCaptureKit, TargetKind::Application) => {
@@ -349,18 +397,42 @@ impl PlatformManager {
         let allow_prompt = request.permission_policy().allows_prompt();
         if allow_prompt
             && auth_override.is_none()
-            && let Ok(req_kinds) =
-                request.required_permission_kinds_for_os(crate::core::schema::PlatformOs::MacOs)
+            && let Ok(req_kinds) = request.required_permission_kinds_for_os(PlatformOs::MacOs)
             && req_kinds.contains(&crate::core::schema::PermissionKind::ScreenRecording)
         {
             crate::permissions::maybe_auto_request_sck_permission(request.permission_policy());
         }
 
-        let (os_ver, ca_tap_ready, ca_in_ready, sck_ready) = probe_macos_readiness();
-        let initial_default_out = query_macos_default_output_uid_now();
-        let initial_default_in = default_in_uid_override
-            .map(str::to_owned)
-            .or_else(query_macos_default_input_uid_now);
+        let needs_default_out = request
+            .targets()
+            .iter()
+            .any(|t| t.kind() == TargetKind::DefaultOutput);
+        let may_use_ca_out_tap = request.targets().iter().any(|t| {
+            !matches!(t.kind(), TargetKind::DefaultInput | TargetKind::InputDevice)
+                && candidate_backends_for_target(
+                    PlatformOs::MacOs,
+                    request.backends().for_os(PlatformOs::MacOs),
+                    t,
+                )
+                .is_ok_and(|cands| cands.contains(&BackendId::CoreAudio))
+        });
+        let needs_default_in = request
+            .targets()
+            .iter()
+            .any(|t| t.kind() == TargetKind::DefaultInput);
+        let resolved_default_out = (needs_default_out || may_use_ca_out_tap)
+            .then(query_macos_default_output_uid_now)
+            .flatten();
+        let initial_default_out = needs_default_out
+            .then(|| resolved_default_out.clone())
+            .flatten();
+        let initial_default_in = if needs_default_in {
+            default_in_uid_override
+                .map(str::to_owned)
+                .or_else(query_macos_default_input_uid_now)
+        } else {
+            None
+        };
 
         let mut resolved_targets = request.targets().to_vec();
         for target in &mut resolved_targets {
@@ -371,6 +443,11 @@ impl PlatformManager {
             );
         }
         let final_request = request.with_targets(resolved_targets);
+        let (os_ver, ca_tap_ready, ca_in_ready, sck_ready) = probe_macos_readiness_for_request(
+            &final_request,
+            resolved_default_out.as_deref(),
+            initial_default_in.as_deref(),
+        );
 
         let plan = resolve_macos_plan_with_readiness(
             &final_request,
@@ -393,7 +470,7 @@ impl PlatformManager {
                 let (stream, topology) = open_single_mac_target_stream(
                     b,
                     &final_request.targets()[0],
-                    initial_default_out.as_deref(),
+                    resolved_default_out.as_deref(),
                     initial_default_in.as_deref(),
                     auth_override,
                     allow_prompt,
@@ -426,11 +503,11 @@ impl PlatformManager {
                     .iter()
                     .map(|t| lower_target_for_backend(t, BackendId::CoreAudio))
                     .collect();
-                let mut tmp_topo = NativeTreeMixTopology::new(
-                    final_request.budgets().max_native_graph_links.clamp(1, 256),
-                )
-                .map_err(|_| CapabilityError::CapacityExceeded)?;
-                let initial_objs = reconcile_target_audio_objects(&lowered_all, &mut tmp_topo)?;
+                let prepared = prepare_coreaudio_topology_open(
+                    lowered_all.clone(),
+                    final_request.budgets().max_native_graph_links,
+                )?;
+                let initial_objs = prepared.initial_objects().to_vec();
                 let root_id = if lowered_all.len() == 1 {
                     lowered_all[0].process_identity()
                 } else {
@@ -440,25 +517,14 @@ impl PlatformManager {
                     initial_objs,
                     true,
                     root_id,
-                    None,
+                    resolved_default_out.clone(),
                     false,
                     policy,
                     timing,
                     &budget,
                     observed,
                 )?;
-                let topo = match start_coreaudio_topology_controller(
-                    lowered_all,
-                    final_request.budgets().max_native_graph_links,
-                    &stream,
-                ) {
-                    Ok(t) => t,
-                    Err(err) => {
-                        stream.stop(Stop::Abort);
-                        let _ = stream.wait_cleanup(cleanup_timeout);
-                        return Err(err);
-                    }
-                };
+                let topo = prepared.start(&stream);
                 let pt_stream = PlatformStream::CoreAudio(stream);
                 let post_stage = match build_passthrough_stage(&final_request, &pt_stream, &budget)
                 {
@@ -489,7 +555,7 @@ impl PlatformManager {
                         let (stream, maybe_topo) = open_single_mac_target_stream(
                             item.resolved_backend,
                             &final_request.targets()[t_idx],
-                            initial_default_out.as_deref(),
+                            resolved_default_out.as_deref(),
                             initial_default_in.as_deref(),
                             auth_override,
                             allow_prompt,
@@ -935,20 +1001,36 @@ impl PlatformManager {
         }
         validate_macos_process_targets(&new_targets)?;
 
-        let (os_ver, ca_tap_ready, ca_in_ready, sck_ready) = probe_macos_readiness();
-        let cur_out = self
-            .opened_default_device
-            .clone()
-            .or_else(query_macos_default_output_uid_now);
-        let cur_in = self
-            .opened_default_input
-            .clone()
-            .or_else(query_macos_default_input_uid_now);
+        let needs_default_out = new_targets
+            .iter()
+            .any(|t| t.kind() == TargetKind::DefaultOutput);
+        let needs_default_in = new_targets
+            .iter()
+            .any(|t| t.kind() == TargetKind::DefaultInput);
+        let cur_out = if needs_default_out {
+            self.opened_default_device
+                .clone()
+                .or_else(query_macos_default_output_uid_now)
+        } else {
+            self.opened_default_device.clone()
+        };
+        let cur_in = if needs_default_in {
+            self.opened_default_input
+                .clone()
+                .or_else(query_macos_default_input_uid_now)
+        } else {
+            self.opened_default_input.clone()
+        };
         for target in &mut new_targets {
             resolve_pinned_mac_target(target, cur_out.as_deref(), cur_in.as_deref());
         }
 
         let candidate_req = self.request.clone().with_targets(new_targets.clone());
+        let (os_ver, ca_tap_ready, ca_in_ready, sck_ready) = probe_macos_readiness_for_request(
+            &candidate_req,
+            cur_out.as_deref(),
+            cur_in.as_deref(),
+        );
         let new_plan = resolve_macos_plan_with_readiness(
             &candidate_req,
             self.timing,
@@ -2290,6 +2372,22 @@ impl CaptureManagerBackend for PlatformManager {
             }
         }
     }
+
+    #[inline]
+    fn arm(&self) {
+        match &self.engine {
+            PlatformExecutionEngine::PassThrough { stream, .. } => {
+                if let Some(active) = stream.as_ref() {
+                    AudioStreamBackend::arm(active);
+                }
+            }
+            PlatformExecutionEngine::SoftwareMix { inputs, .. } => {
+                for inp in inputs {
+                    AudioStreamBackend::arm(&inp.stream);
+                }
+            }
+        }
+    }
 }
 
 impl Drop for PlatformManager {
@@ -2693,6 +2791,109 @@ mod tests {
             "expected < 25ms event-driven wait_cleanup, got {:?}",
             t_stop.elapsed()
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn platform_manager_passthrough_follow_adapts_across_rate_and_channel_switches()
+    -> Result<(), CapabilityError> {
+        let budget = StorageBudget::new(8, 32 * 1024 * 1024).unwrap();
+        let fmt_48k_2ch = Arc::new(
+            Format::new(
+                SampleType::F32,
+                ByteOrder::Little,
+                48_000,
+                2,
+                Layout::Known(Arc::from([Channel::FrontLeft, Channel::FrontRight])),
+            )
+            .unwrap(),
+        );
+        let fmt_44k_2ch = Arc::new(
+            Format::new(
+                SampleType::F32,
+                ByteOrder::Little,
+                44_100,
+                2,
+                Layout::Known(Arc::from([Channel::FrontLeft, Channel::FrontRight])),
+            )
+            .unwrap(),
+        );
+        let fmt_48k_1ch = Arc::new(
+            Format::new(
+                SampleType::F32,
+                ByteOrder::Little,
+                48_000,
+                1,
+                Layout::Known(Arc::from([Channel::Mono])),
+            )
+            .unwrap(),
+        );
+
+        // Use non-unit gain (`0.5`) so `PassThroughStage` (`needs_post_output_stage() == true`)
+        // owns the `out_pool` without `OutputConverter`.
+        let follow_out = CaptureTarget::default_output(DefaultDeviceMode::Follow)
+            .with_gain(0.5)
+            .unwrap();
+        let s_48k = PlatformStream::CoreAudio(CoreAudioTapStream::from_synthetic_packets(
+            fmt_48k_2ch.clone(),
+            1,
+            make_tone_packets_f32_stereo(48_000, 1000.0, 1000.0, 4, 240),
+            &budget,
+        )?);
+        let mut raw_mgr = PlatformManager::from_synthetic_streams(
+            CaptureRequest::single(follow_out),
+            vec![(BackendId::CoreAudio, s_48k)],
+            budget.clone(),
+        )?;
+
+        // 1. Same-channel rate switch: 48 kHz 2ch -> 44.1 kHz 2ch.
+        let s_44k = PlatformStream::CoreAudio(CoreAudioTapStream::from_synthetic_packets(
+            fmt_44k_2ch.clone(),
+            1,
+            make_tone_packets_f32_stereo(44_100, 1000.0, 1000.0, 4, 220),
+            &budget,
+        )?);
+        assert_eq!(
+            raw_mgr.apply_opened_default_stream_for_test(TargetKind::DefaultOutput, s_44k),
+            Ok(true)
+        );
+        let bnd_44k = raw_mgr.pending_boundary.take().unwrap();
+        assert_eq!(bnd_44k.format, fmt_44k_2ch);
+        let owned_44k = raw_mgr
+            .read_with_cancel(220, Duration::from_millis(50), Cancellation::default())
+            .unwrap();
+        assert_eq!(owned_44k.frames, 220);
+        assert_eq!(owned_44k.chunks[0].block.format(), fmt_44k_2ch.as_ref());
+
+        // 2. Channel-count switch: 44.1 kHz 2ch -> 48 kHz 1ch.
+        let mut mono_pkts = Vec::new();
+        for p in 0..4usize {
+            let mut bytes = Vec::with_capacity(240 * 4);
+            for _ in 0..240 {
+                bytes.extend_from_slice(&0.5_f32.to_le_bytes());
+            }
+            mono_pkts.push((bytes, 240, 10_000_000 + (p as u64) * 5_000_000));
+        }
+        let s_1ch = PlatformStream::CoreAudio(CoreAudioTapStream::from_synthetic_packets(
+            fmt_48k_1ch.clone(),
+            1,
+            mono_pkts,
+            &budget,
+        )?);
+        assert_eq!(
+            raw_mgr.apply_opened_default_stream_for_test(TargetKind::DefaultOutput, s_1ch),
+            Ok(true)
+        );
+        let bnd_1ch = raw_mgr.pending_boundary.take().unwrap();
+        assert_eq!(bnd_1ch.format, fmt_48k_1ch);
+        let owned_1ch = raw_mgr
+            .read_with_cancel(240, Duration::from_millis(50), Cancellation::default())
+            .unwrap();
+        assert_eq!(owned_1ch.frames, 240);
+        assert_eq!(owned_1ch.chunks[0].block.format(), fmt_48k_1ch.as_ref());
+        let first_val = f32::from_le_bytes(owned_1ch.chunks[0].bytes()[0..4].try_into().unwrap());
+        assert!((first_val - 0.25_f32).abs() <= 1e-6);
 
         Ok(())
     }
