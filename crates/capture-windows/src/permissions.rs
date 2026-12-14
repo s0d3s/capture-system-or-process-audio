@@ -1,10 +1,12 @@
+#[cfg(windows)]
+use crate::core::schema::TargetKind;
 use crate::{
     capabilities::MIN_WINDOWS_ENDPOINT_BUILD,
     core::{
         planner::required_permission_kinds_for_os,
         schema::{
             Backends, CaptureTarget, PermissionEntry, PermissionKind, PermissionReport,
-            PermissionState, PlatformOs, TargetKind,
+            PermissionState, PlatformOs,
         },
         traits::{CapabilityError, PermissionsBackend},
     },
@@ -19,6 +21,7 @@ use std::time::Duration;
 /// 3. User `HKCU\...\CapabilityAccessManager\ConsentStore\microphone` `"Value" == "Deny"` -> `Denied`
 /// 4. Win32 Desktop `HKCU\...\ConsentStore\microphone\NonPackaged` `"Value" == "Deny"` -> `Denied`
 /// 5. Otherwise (`"Allow"` or unconfigured default) -> `PermissionState::Granted`.
+#[cfg(any(windows, test))]
 pub fn evaluate_windows_mic_consent(
     policy_let_apps_access: Option<u32>,
     machine_value: Option<&str>,
@@ -231,6 +234,7 @@ pub fn query_windows_microphone_permission_state() -> PermissionState {
     }
 }
 
+#[cfg(windows)]
 pub fn ensure_windows_target_permission(target: &CaptureTarget) -> Result<(), CapabilityError> {
     if matches!(
         target.kind(),

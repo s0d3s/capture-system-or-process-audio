@@ -33,6 +33,7 @@ impl Packets {
         }
     }
 
+    #[cfg(windows)]
     pub fn with_clock_domain(clock_domain: u64, device_positions: bool) -> Self {
         Self {
             sequence: 0,

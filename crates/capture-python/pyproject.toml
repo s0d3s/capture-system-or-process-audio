@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "capture-system-or-process-audio"
-version = "1.4.1"
+version = "1.4.2"
 description = "Cross-platform system loopback, single-app/process & mic PCM audio capture + live mixer (with drop-in PyAudioWPatch, sounddevice, SoundCard, SpeechRecognition & Whisper adapters)"
 readme = "README.md"
 license = "MIT OR Apache-2.0"

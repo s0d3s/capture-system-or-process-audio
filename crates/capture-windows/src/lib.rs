@@ -1,6 +1,7 @@
 #![deny(unsafe_code)]
 
 pub(crate) mod capabilities;
+#[cfg(any(windows, test))]
 mod packets;
 pub(crate) mod permissions;
 

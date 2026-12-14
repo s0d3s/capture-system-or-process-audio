@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use crate::core::{
     planner::{CapturePlanReport, CaptureRequest},
     schema::{
@@ -8,17 +9,26 @@ use crate::core::{
 };
 
 pub const MIN_WINDOWS_ENDPOINT_BUILD: u32 = 19041;
+#[cfg(windows)]
 pub const MIN_WINDOWS_PROCESS_LOOPBACK_BUILD: u32 = 20348;
 
+#[cfg(windows)]
 pub const HRESULT_E_ACCESSDENIED: i32 = 0x8007_0005u32 as i32;
+#[cfg(windows)]
 pub const HRESULT_ERROR_INVALID_PARAMETER: i32 = 0x8007_0057u32 as i32;
+#[cfg(windows)]
 pub const HRESULT_ERROR_NOT_FOUND: i32 = 0x8007_0490u32 as i32;
+#[cfg(windows)]
 pub const HRESULT_AUDCLNT_E_DEVICE_INVALIDATED: i32 = 0x8889_0004u32 as i32;
+#[cfg(windows)]
 pub const HRESULT_AUDCLNT_E_DEVICE_IN_USE: i32 = 0x8889_000Au32 as i32;
+#[cfg(windows)]
 pub const HRESULT_AUDCLNT_E_ENDPOINT_CREATE_FAILED: i32 = 0x8889_000Fu32 as i32;
+#[cfg(windows)]
 pub const HRESULT_AUDCLNT_E_SERVICE_NOT_RUNNING: i32 = 0x8889_0010u32 as i32;
 
 /// Map known WASAPI / MMDevice / Windows privacy `HRESULT` codes to structured `CapabilityError`s.
+#[cfg(windows)]
 pub fn map_wasapi_hresult(hr: i32) -> Option<CapabilityError> {
     match hr {
         HRESULT_E_ACCESSDENIED => Some(CapabilityError::PermissionDenied),
@@ -52,6 +62,7 @@ pub fn current_windows_build() -> u32 {
 }
 
 /// Enforce Windows build floors: 19041 for endpoints and microphones, 20348 for process loopback.
+#[cfg(windows)]
 pub fn resolve_windows_plan_for_build(
     request: &CaptureRequest,
     timing: TimingRequirement,
@@ -81,6 +92,7 @@ pub fn resolve_windows_plan_for_build(
     })
 }
 
+#[cfg(windows)]
 pub fn resolve_windows_plan(
     request: &CaptureRequest,
     timing: TimingRequirement,
@@ -88,6 +100,7 @@ pub fn resolve_windows_plan(
     resolve_windows_plan_for_build(request, timing, current_windows_build())
 }
 
+#[cfg(windows)]
 pub fn check_capture_target_for_build(
     target: &CaptureTarget,
     tree_range: ProcessTreeRange,
@@ -102,6 +115,7 @@ pub fn check_capture_target_for_build(
     Ok(report.target_plans[0].acquisition)
 }
 
+#[cfg(windows)]
 pub fn check_capture_target(
     target: &CaptureTarget,
     tree_range: ProcessTreeRange,
